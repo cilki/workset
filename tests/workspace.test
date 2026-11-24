@@ -479,10 +479,12 @@ testCloneAndRestoreRejectEmptyPattern() {
 ## A clone goes through the user's git configuration like `git clone` does, so
 ## a global `url.<base>.insteadOf` (how https:// URLs are usually sent over
 ## SSH) decides where the repo is fetched from. The host never resolves, so
-## the clone only succeeds by following the rewrite.
+## the clone only succeeds by following the rewrite. The remote's HEAD has to
+## name the branch pushed to it, or the clone has nothing to check out: the test
+## replaces the global config, so `init.defaultBranch` can't be relied on.
 testCloneFollowsGlobalInsteadOf() {
 	newWorkspace
-	git init -q --bare "$PWD/../remote.git"
+	git init -q --bare -b main "$PWD/../remote.git"
 	createRepo ../seed 2
 	git -C ../seed push -q "$PWD/../remote.git" main
 
