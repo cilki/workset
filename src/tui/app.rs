@@ -19,9 +19,6 @@ pub enum Section {
 }
 
 impl Section {
-    /// Both panels, in the order the selection prefers them
-    const ALL: [Section; 2] = [Section::Workspace, Section::Library];
-
     fn other(self) -> Self {
         match self {
             Section::Workspace => Section::Library,
@@ -55,6 +52,13 @@ pub struct App {
     /// path responsible for clearing the other one.
     selected: Option<usize>,
     pub search_query: String,
+    /// The panel the last search was started from, which is where an
+    /// automatic selection looks first. A filter matches both panels, so
+    /// without this the workspace would always win: a user who Tabs to the
+    /// library and types the name of a repo to restore would have the
+    /// selection pulled back to whatever workspace repo also matches, and
+    /// Enter would open a shell there instead of restoring.
+    search_section: Section,
     pub active_section: Section,
     /// Whether the terminal is too narrow for the side-by-side layout; set
     /// each frame from the terminal width. Only the active section is
@@ -101,6 +105,7 @@ impl App {
             trees: [Vec::new(), Vec::new()],
             selected: None,
             search_query: String::new(),
+            search_section: Section::Workspace,
             active_section: Section::Workspace,
             single_panel: false,
             matcher: SkimMatcherV2::default(),
@@ -118,6 +123,13 @@ impl App {
         };
         app.update_repos(workspace_repos, library_repos);
         app
+    }
+
+    /// Enter search mode from the panel the user is in. An existing query is
+    /// kept, so '/' resumes editing an active filter.
+    pub fn start_search(&mut self) {
+        self.mode = AppMode::Search;
+        self.search_section = self.active_section;
     }
 
     pub fn filter_repos(&mut self) {
@@ -211,7 +223,8 @@ impl App {
     }
 
     /// Select the first item in the first section that has any, preferring the
-    /// workspace. Marks the selection as automatic.
+    /// one the last search started from (the workspace, until a search is
+    /// started from the library). Marks the selection as automatic.
     ///
     /// While a filter is applied, that item is the first matching repo rather
     /// than the first row, which is only the directory above it: a filter is
@@ -220,7 +233,8 @@ impl App {
     fn select_first_available(&mut self) {
         self.selected = None;
         let is_wanted = |node: &TreeNode| self.search_query.is_empty() || node.repo_info.is_some();
-        let first = Section::ALL.into_iter().find_map(|section| {
+        let preferred = [self.search_section, self.search_section.other()];
+        let first = preferred.into_iter().find_map(|section| {
             flatten_trees(self.trees(section))
                 .iter()
                 .position(|(node, _, _, _)| is_wanted(node))
@@ -689,6 +703,52 @@ mod tests {
         app.clear_search();
         assert_eq!(app.active_section, Section::Workspace);
         assert_eq!(selected_path(&app).as_deref(), Some("github.com"));
+    }
+
+    /// A search started from the library looks for a repo to restore: the
+    /// selection stays in the library when both panels match, so Enter
+    /// restores the match instead of opening a shell in a workspace repo
+    #[test]
+    fn search_from_the_library_selects_the_library_match() {
+        let mut app = App::new(
+            "workspace".to_string(),
+            vec![repo("github.com/foo/tool")],
+            vec![repo("github.com/bar/tool")],
+        );
+        app.switch_section();
+        assert_eq!(app.active_section, Section::Library);
+
+        app.start_search();
+        app.search_query = "tool".to_string();
+        app.filter_repos();
+        assert_eq!(app.active_section, Section::Library);
+        assert_eq!(selected_path(&app).as_deref(), Some("github.com/bar/tool"));
+
+        // A rescan while the filter is applied keeps it there
+        app.update_repos(
+            vec![repo("github.com/foo/tool")],
+            vec![repo("github.com/bar/tool")],
+        );
+        assert_eq!(app.active_section, Section::Library);
+        assert_eq!(selected_path(&app).as_deref(), Some("github.com/bar/tool"));
+
+        // A query only the workspace matches still finds its repo there
+        app.search_query = "foo".to_string();
+        app.filter_repos();
+        assert_eq!(app.active_section, Section::Workspace);
+        assert_eq!(selected_path(&app).as_deref(), Some("github.com/foo/tool"));
+
+        // Clearing the filter returns to the panel the search started from
+        app.clear_search();
+        assert_eq!(app.active_section, Section::Library);
+
+        // A search started from the workspace prefers the workspace again
+        app.switch_section();
+        app.start_search();
+        app.search_query = "tool".to_string();
+        app.filter_repos();
+        assert_eq!(app.active_section, Section::Workspace);
+        assert_eq!(selected_path(&app).as_deref(), Some("github.com/foo/tool"));
     }
 
     #[test]

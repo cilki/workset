@@ -863,11 +863,7 @@ fn run_app<B: ratatui::backend::Backend>(
                     KeyCode::Char('?') => {
                         app.help_visible = true;
                     }
-                    KeyCode::Char('/') => {
-                        // Keep any existing query so '/' resumes editing an
-                        // active filter
-                        app.mode = AppMode::Search;
-                    }
+                    KeyCode::Char('/') => app.start_search(),
                     _ => {}
                 },
                 AppMode::Search => match code {
