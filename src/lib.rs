@@ -40,7 +40,11 @@ pub struct RepoPattern {
 /// reach the forge there. Kept, it sent `workset clone
 /// ssh://git@host:2222/owner/repo` to `https://host:2222/...`, where nothing
 /// answers HTTPS, and filed the repo under `host:2222/` besides.
-fn strip_url_syntax(pattern: &str) -> String {
+///
+/// Also returns whether the input named its host explicitly — through a
+/// scheme, a `user@` in front of it, or a port after it — rather than leaving
+/// [`RepoPattern::from_str`] to guess whether the first component is one.
+fn strip_url_syntax(pattern: &str) -> (String, bool) {
     let pattern = pattern.trim();
     // https://, ssh://, git://, git+ssh://
     let (scheme, pattern) = pattern
@@ -53,7 +57,13 @@ fn strip_url_syntax(pattern: &str) -> String {
     // The host is everything up to the first '/' — or, in the SSH form
     // `git@host:owner/repo`, up to the ':' inside that first component
     let (host, path) = pattern.split_once('/').unwrap_or((pattern, ""));
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let (user, host) = host
+        .rsplit_once('@')
+        .map_or((None, host), |(user, host)| (Some(user), host));
+    let has_port = host
+        .split_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    let names_host = scheme.is_some() || user.is_some() || has_port;
     let host = match host.split_once(':') {
         // `host:1234` is a port and stays with the host; `host:owner` is the
         // SSH form's separator and becomes the '/' a pattern uses
@@ -69,18 +79,25 @@ fn strip_url_syntax(pattern: &str) -> String {
     } else {
         format!("{}/{}", host, path)
     };
-    joined.trim_end_matches('/').to_string()
+    (joined.trim_end_matches('/').to_string(), names_host)
 }
 
 impl FromStr for RepoPattern {
     type Err = std::convert::Infallible;
 
     fn from_str(pattern: &str) -> std::result::Result<Self, Self::Err> {
-        let pattern = strip_url_syntax(pattern);
+        let (pattern, names_host) = strip_url_syntax(pattern);
 
-        // If the first component looks like a domain (contains '.'), it's a provider
+        // A URL that spells out its host names the provider outright. A bare
+        // pattern doesn't say, so its first component is a provider only if it
+        // looks like a domain (contains '.'): `user/repo` stays a local path.
+        // Applying that guess to URLs as well turned away the clone URL of
+        // every forge on a dotless host — `https://localhost/...`,
+        // `git@gitea:owner/repo` from an intranet — with "No provider
+        // specified", while the provider sat in plain sight.
+        let is_provider = |first: &str| (names_host && !first.is_empty()) || first.contains('.');
         Ok(match pattern.split_once('/') {
-            Some((first, rest)) if first.contains('.') => Self {
+            Some((first, rest)) if is_provider(first) => Self {
                 provider: Some(first.to_string()),
                 // A clone URL's ".git" suffix names the repository on the
                 // remote, not the directory it is checked out into. Left on, it
@@ -5393,6 +5410,36 @@ mod tests {
                 "parsing {url}"
             );
         }
+    }
+
+    /// A forge on a host without a dot — `localhost`, an intranet name — still
+    /// hands out clone URLs, and the URL says which part is the host. Only a
+    /// bare pattern leaves that to the guess that a provider contains a dot.
+    #[test]
+    fn a_url_names_its_host_as_the_provider_even_without_a_dot() {
+        for (url, provider) in [
+            ("https://localhost/cilki/workset.git", "localhost"),
+            ("https://localhost:3000/cilki/workset", "localhost:3000"),
+            ("localhost:3000/cilki/workset", "localhost:3000"),
+            ("http://gitea/cilki/workset.git", "gitea"),
+            ("ssh://git@gitea:2222/cilki/workset.git", "gitea"),
+            ("git@gitea:cilki/workset.git", "gitea"),
+        ] {
+            assert_eq!(
+                str::parse::<RepoPattern>(url).unwrap(),
+                RepoPattern {
+                    provider: Some(provider.to_string()),
+                    path: "cilki/workset".to_string(),
+                },
+                "parsing {url}"
+            );
+        }
+
+        // A URL with no host left names no provider
+        assert_eq!(
+            str::parse::<RepoPattern>("https:///repo").unwrap().provider,
+            None
+        );
     }
 
     /// Patterns that name a path rather than a remote are what `drop` and

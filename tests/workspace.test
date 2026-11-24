@@ -494,6 +494,23 @@ testCloneFollowsGlobalInsteadOf() {
 	[ -f example.invalid/user/mirror/file1.txt ]
 }
 
+## The clone URL of a forge on a host without a dot (localhost, an intranet
+## name) names its host outright, so it clones instead of being refused for
+## not naming a provider
+testCloneUrlOfDotlessHost() {
+	newWorkspace
+	git init -q --bare "$PWD/../remote.git"
+	createRepo ../seed 1
+	git -C ../seed push -q "$PWD/../remote.git" main
+
+	export GIT_CONFIG_GLOBAL="$PWD/../gitconfig"
+	git config --global url."file://$PWD/../remote.git".insteadOf \
+		https://localhost:3000/user/repo
+
+	workset clone https://localhost:3000/user/repo.git | grep "^Cloned localhost:3000/user/repo$"
+	[ -f localhost:3000/user/repo/file0.txt ]
+}
+
 ## The commands that take no pattern say so instead of ignoring one
 testArgumentlessCommandsRejectExtraArguments() {
 	newWorkspace
