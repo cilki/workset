@@ -665,8 +665,19 @@ fn main() -> Result<ExitCode> {
                     false
                 } else {
                     let interrupt = Interrupt::listen()?;
+                    // A repo named twice in one request — the same pattern
+                    // typed again, or its clone URL beside its path — is
+                    // cloned by the first and then found "already in the
+                    // workspace" by the second, failing a request that did
+                    // everything it asked for. Each repo is attempted once;
+                    // a failed attempt has already been reported and failed
+                    // the request.
+                    let mut attempted = std::collections::HashSet::new();
                     for_each_pattern(&patterns, "clone", |requested| {
                         let Ok(pattern) = requested.parse::<workset::RepoPattern>();
+                        if !attempted.insert(pattern.full_path()) {
+                            return Ok(true);
+                        }
                         let cloned = clone_repo(&workspace, &pattern, &interrupt.requested);
                         // By now an interrupted clone has taken back what it
                         // made, so the signal can end the request

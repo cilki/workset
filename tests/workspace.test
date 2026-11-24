@@ -560,6 +560,30 @@ testCloneInterruptedLeavesNothing() {
 	[ -f example.invalid/user/quiet/file0.txt ]
 }
 
+## A repo named twice in one clone request, by its path and by its clone URL,
+## is cloned once and the request succeeds: the second name used to find the
+## repo the first had just cloned "already in the workspace" and fail
+testCloneSameRepoTwiceInOneRequest() {
+	newWorkspace
+	git init -q --bare "$PWD/../remote.git"
+	createRepo ../seed 1
+	git -C ../seed push -q "$PWD/../remote.git" main
+
+	export GIT_CONFIG_GLOBAL="$PWD/../gitconfig"
+	git config --global url."file://$PWD/../remote.git".insteadOf \
+		https://example.invalid/user/repo
+
+	output=$(workset clone example.invalid/user/repo \
+		git@example.invalid:user/repo.git 2>&1)
+	[ "$(echo "$output" | grep -c "^Cloned example.invalid/user/repo$")" -eq 1 ]
+	echo "$output" | grep -q "already in the workspace" && exit 1
+	[ -f example.invalid/user/repo/file0.txt ]
+
+	# A repo that is already there is still reported, once
+	output=$(workset clone example.invalid/user/repo example.invalid/user/repo 2>&1) && exit 1
+	[ "$(echo "$output" | grep -c "already in the workspace")" -eq 1 ]
+}
+
 ## The commands that take no pattern say so instead of ignoring one
 testArgumentlessCommandsRejectExtraArguments() {
 	newWorkspace
