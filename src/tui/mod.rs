@@ -995,14 +995,26 @@ fn help_bindings(app: &App) -> Vec<(&'static str, Color, &'static str)> {
     bindings
 }
 
+/// Rows the help overlay gives the logo when the terminal has them to spare
+const HELP_IMAGE_ROWS: u16 = 7;
+
 /// Render the keybindings overlay, toggled with '?' and also closed by Esc
 fn render_help_dialog(f: &mut Frame, app: &mut App) {
     let bindings = help_bindings(app);
-    let image_rows: u16 = if app.help_image.is_some() { 7 } else { 0 };
-
     let area = f.area();
+
+    // The bindings and the border, which is what the overlay is for
+    let text_rows = bindings.len() as u16 + 2;
+    // The logo is decoration, so it only gets rows the bindings can spare: in
+    // a terminal too short for both it used to keep its seven and push the
+    // last bindings — quit among them — off the bottom of the overlay
+    let image_rows: u16 = match app.help_image {
+        Some(_) if area.height >= text_rows + HELP_IMAGE_ROWS => HELP_IMAGE_ROWS,
+        _ => 0,
+    };
+
     let dialog_width = area.width.min(56);
-    let dialog_height = area.height.min(image_rows + bindings.len() as u16 + 2);
+    let dialog_height = area.height.min(image_rows + text_rows);
     let dialog_area = Rect::new(
         (area.width.saturating_sub(dialog_width)) / 2,
         (area.height.saturating_sub(dialog_height)) / 2,
@@ -1023,7 +1035,9 @@ fn render_help_dialog(f: &mut Frame, app: &mut App) {
         .constraints([Constraint::Length(image_rows), Constraint::Min(0)])
         .split(inner);
 
-    if let Some(protocol) = app.help_image.as_mut() {
+    if let Some(protocol) = app.help_image.as_mut()
+        && image_rows > 0
+    {
         f.render_stateful_widget(StatefulImage::default(), chunks[0], protocol);
     }
 
@@ -1922,6 +1936,47 @@ mod tests {
                 .bg,
             Some(Color::Yellow)
         );
+    }
+
+    #[test]
+    fn help_overlay_gives_up_the_logo_before_any_binding() {
+        let render = |height: u16| {
+            let mut app = App::new("ws".to_string(), Vec::new(), Vec::new());
+            app.help_image = build_help_image(&Picker::halfblocks());
+            assert!(app.help_image.is_some());
+            app.help_visible = true;
+
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(60, height)).unwrap();
+            terminal.draw(|f| render_help_dialog(f, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let has_logo = |screen: &str| screen.contains('▄') || screen.contains('▀');
+
+        // Room for everything: the logo sits above every binding
+        let tall = render(30);
+        assert!(has_logo(&tall), "{tall}");
+        assert!(tall.contains("quit"), "{tall}");
+
+        // Too short for both: the logo goes and every binding stays, where the
+        // logo used to keep its rows and cut off the last four bindings
+        let short = render(12);
+        assert!(!has_logo(&short), "{short}");
+        let app = App::new("ws".to_string(), Vec::new(), Vec::new());
+        for (_, _, description) in help_bindings(&app) {
+            assert!(
+                short.contains(description),
+                "{description} missing:\n{short}"
+            );
+        }
     }
 
     #[test]
