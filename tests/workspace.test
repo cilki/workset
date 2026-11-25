@@ -498,10 +498,11 @@ testCloneFollowsGlobalInsteadOf() {
 
 ## The clone URL of a forge on a host without a dot (localhost, an intranet
 ## name) names its host outright, so it clones instead of being refused for
-## not naming a provider
+## not naming a provider. Like testCloneFollowsGlobalInsteadOf, the remote has
+## to name its branch itself for the clone to have anything to check out.
 testCloneUrlOfDotlessHost() {
 	newWorkspace
-	git init -q --bare "$PWD/../remote.git"
+	git init -q --bare -b main "$PWD/../remote.git"
 	createRepo ../seed 1
 	git -C ../seed push -q "$PWD/../remote.git" main
 
