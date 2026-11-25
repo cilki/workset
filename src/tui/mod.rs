@@ -12,7 +12,7 @@ use metadata::{format_size, format_time_ago_verbose, get_repo_size};
 use tree::{RepoInfo, RepoOperationStatus, TreeNode};
 use watcher::FileWatcher;
 
-use crate::{RepoPattern, Workspace};
+use crate::Workspace;
 use anyhow::{Result, anyhow, bail};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
@@ -637,32 +637,49 @@ fn run_repo_operation<B: ratatui::backend::Backend>(
     Ok(())
 }
 
-/// Drop each of the workspace repos at the given tree paths into the library
+/// Drop each of the given workspace repos, each a row's display name and the
+/// path it was found at, into the library
 fn drop_to_library<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
     workspace: &Workspace,
-    repo_paths: &[String],
+    repos: &[(String, PathBuf)],
 ) -> Result<()> {
+    let names: Vec<String> = repos.iter().map(|(name, _)| name.clone()).collect();
+    let paths: HashMap<&str, &Path> = repos
+        .iter()
+        .map(|(name, path)| (name.as_str(), path.as_path()))
+        .collect();
     run_repo_operation(
         terminal,
         app,
-        repo_paths,
+        &names,
         RepoOperationStatus::Dropping,
-        |repo_path| {
-            // Tree paths are already workspace-relative paths, so they name
-            // their repo verbatim rather than being read as a clone URL
-            let pattern = RepoPattern::from_relative_path(repo_path);
-            // A repo left in place (uncommitted or unpushed changes) is a
-            // failure as far as the UI is concerned, so the row says why
-            // instead of silently reporting success
-            let report = workspace.drop(&pattern, false, false)?;
-            match report.skipped.first() {
-                Some((_, blocker)) => bail!("{blocker}"),
-                None => Ok(()),
-            }
-        },
+        |name| drop_row(workspace, paths[name]),
     )
+}
+
+/// Drop the workspace repo a row was found at, failing with the reason it
+/// stayed where it is.
+///
+/// The row's path is what gets dropped, not its display name: a name that
+/// isn't UTF-8 is displayed lossily, and the pattern made from it named no
+/// directory on disk. Such a drop matched nothing, and since nothing was
+/// skipped either the row reported success while the repo stayed put.
+fn drop_row(workspace: &Workspace, path: &Path) -> Result<()> {
+    let report = workspace.drop_under(path, false, false)?;
+    // Nothing there to drop — the repo went away after the row was drawn —
+    // is not a drop that happened
+    if report.is_empty() {
+        bail!("no longer in the workspace");
+    }
+    // A repo left in place (uncommitted or unpushed changes) is a failure as
+    // far as the UI is concerned, so the row says why instead of silently
+    // reporting success
+    match report.skipped.first() {
+        Some((_, blocker)) => bail!("{blocker}"),
+        None => Ok(()),
+    }
 }
 
 fn draw<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, app: &mut App) -> Result<()> {
@@ -810,9 +827,9 @@ fn run_app<B: ratatui::backend::Backend>(
                         if app.active_section == Section::Workspace
                             && let Some(node) = app.selected_node()
                         {
-                            let repo_paths = node.collect_repo_paths();
-                            if !repo_paths.is_empty() {
-                                drop_to_library(terminal, app, workspace, &repo_paths)?;
+                            let repos = node.collect_repos();
+                            if !repos.is_empty() {
+                                drop_to_library(terminal, app, workspace, &repos)?;
                                 background.reload(app, workspace);
                             }
                         }
@@ -1636,6 +1653,34 @@ mod tests {
 
         // A shell that runs and fails is the user's own exit status
         assert_eq!(run_shell("false", &repo), Ok(()));
+    }
+
+    /// A row is dropped by the path it was found at. Its display name is the
+    /// lossy rendering of that path, so for a name that isn't UTF-8 it names
+    /// no directory, and dropping by it used to match nothing — which, with
+    /// nothing skipped either, the row reported as a successful drop.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_row_drops_the_repo_it_was_found_at() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp.path().join("ws"),
+        };
+        std::fs::create_dir_all(workspace.library_path()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xffname");
+        let repo = workspace.path.join(name);
+        gix::init(&repo).unwrap();
+
+        drop_row(&workspace, &repo).unwrap();
+        assert!(!repo.exists());
+        assert!(workspace.library_path().join(name).is_dir());
+
+        // A repo that went away after its row was drawn wasn't dropped by
+        // anyone pressing 'd', and the row says so
+        let gone = drop_row(&workspace, &repo).unwrap_err().to_string();
+        assert_eq!(gone, "no longer in the workspace");
     }
 
     /// The rows discovery announces are the scan's input, so everything

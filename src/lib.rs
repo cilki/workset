@@ -2026,7 +2026,7 @@ impl Workspace {
 
         if !delete {
             // Store the repository in the library using workspace-relative path
-            self.store_in_library(&relative_path)?;
+            self.store_in_library(&relative)?;
         }
 
         // Remove the directory. The caller's working directory is read before
@@ -2114,7 +2114,12 @@ impl Workspace {
     /// this operation must be run in a work tree", `list` called it
     /// unreadable, and nothing said that `git config core.bare false` was the
     /// way out.
-    pub fn store_in_library(&self, relative_path: &str) -> Result<()> {
+    ///
+    /// The path is taken as a path, not a string: one that isn't UTF-8 has no
+    /// string that names it, and a lossy one names a directory that isn't
+    /// there.
+    pub fn store_in_library(&self, relative_path: impl AsRef<Path>) -> Result<()> {
+        let relative_path = relative_path.as_ref();
         let source = self.path.join(relative_path).join(".git");
         let dest = self.library_path().join(relative_path);
 

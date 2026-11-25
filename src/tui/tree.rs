@@ -111,6 +111,18 @@ impl TreeNode {
         paths
     }
 
+    /// Collect the display name and path of every repo in this subtree
+    pub fn collect_repos(&self) -> Vec<(String, PathBuf)> {
+        let mut repos = Vec::new();
+        if let Some(ref repo) = self.repo_info {
+            repos.push((repo.display_name.clone(), repo.path.clone()));
+        }
+        for child in &self.children {
+            repos.extend(child.collect_repos());
+        }
+        repos
+    }
+
     /// Count repos in this subtree
     pub fn count_repos(&self) -> usize {
         let mut count = if self.repo_info.is_some() { 1 } else { 0 };
