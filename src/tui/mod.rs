@@ -26,7 +26,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, HighlightSpacing, List, ListItem, Paragraph},
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1185,7 +1185,8 @@ fn remote_status_line(remote: &RemoteInfo, state: RemoteSyncState) -> Line<'stat
 
 /// Render the workspace or library tree panel
 fn render_tree_panel(f: &mut Frame, app: &App, area: Rect, section: Section) {
-    // Account for: 2 for borders, 2 for highlight symbol ">> ", 1 for padding on right
+    // Account for: 2 for borders, 3 for the highlight symbol's column (">> ";
+    // the list reserves it whether or not the panel has a selection)
     let available_width = area.width.saturating_sub(5) as usize;
 
     // Workspace repos show status icons and modification time; library repos show size
@@ -1257,7 +1258,13 @@ fn render_tree_panel(f: &mut Frame, app: &App, area: Rect, section: Section) {
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol(">> ");
+        .highlight_symbol(">> ")
+        // Only the active panel has a selection, and by default the list
+        // leaves out the symbol's column when nothing is selected: the
+        // inactive panel's tree then sat three columns further left, ended
+        // three columns short of its border, and jumped sideways every time
+        // Tab (or a drop or restore) moved the focus between the panels.
+        .highlight_spacing(HighlightSpacing::Always);
 
     // Create a custom state wrapper for rendering
     let mut list_state = ratatui::widgets::ListState::default();
@@ -1922,6 +1929,57 @@ mod tests {
                 .bg,
             Some(Color::Yellow)
         );
+    }
+
+    /// A panel's rows sit in the same columns whether or not the panel has
+    /// the focus: only the highlight symbol in front of the selected row
+    /// differs. The panel without a selection used to drop the symbol's
+    /// column altogether, so its tree shifted left and its right-aligned
+    /// metadata stopped short of the border.
+    #[test]
+    fn a_panel_keeps_its_columns_when_it_loses_the_focus() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let repo = |name: &str| RepoInfo {
+            path: PathBuf::from(format!("/ws/{name}")),
+            display_name: name.to_string(),
+            tree_path: Some(format!("example.com/{name}")),
+            size_bytes: Some(2048),
+            ..Default::default()
+        };
+        let mut app = App::new("/ws".to_string(), vec![repo("here")], vec![repo("away")]);
+
+        let render = |app: &App, section: Section| {
+            let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+            terminal
+                .draw(|f| render_tree_panel(f, app, f.area(), section))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height)
+                .map(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        // The border's colour and the selected row's symbol
+                        // are what focus is allowed to change
+                        .replace(">> ", "   ")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for section in [Section::Workspace, Section::Library] {
+            app.active_section = section;
+            app.switch_section();
+            assert_ne!(app.active_section, section);
+            let unfocused = render(&app, section);
+            app.switch_section();
+            assert_eq!(app.active_section, section);
+            let focused = render(&app, section);
+
+            // Compare the tree rows, above the detail rows the selected repo
+            // gets
+            assert_eq!(focused[1..3], unfocused[1..3], "{section:?}");
+        }
     }
 
     #[test]
