@@ -135,16 +135,8 @@ impl App {
     fn rebuild_trees(&mut self) {
         // Repos are matched against the path shown in the tree; an empty
         // query matches everything
-        let matches = |repo: &RepoInfo| {
-            self.search_query.is_empty()
-                || self
-                    .matcher
-                    .fuzzy_match(
-                        repo.tree_path.as_deref().unwrap_or(&repo.display_name),
-                        &self.search_query,
-                    )
-                    .is_some()
-        };
+        let matches =
+            |repo: &RepoInfo| self.search_query.is_empty() || self.search_score(repo).is_some();
         let workspace = build_tree(
             self.workspace_repos_with_overlays()
                 .into_iter()
@@ -217,19 +209,42 @@ impl App {
     /// than the first row, which is only the directory above it: a filter is
     /// how a repo is found, and Enter on that directory would collapse it
     /// instead of opening the repo the user just typed.
+    ///
+    /// Of the repos that match, it is the one that matches best. The match is
+    /// fuzzy, so a short query matches nearly everything: `pr` matches
+    /// `example.com/u/other` through the `p` of the host and the `r` of the
+    /// name, and that row, coming first in the tree, took the selection away
+    /// from `example.com/u/proj`. Enter then opened a shell in the wrong repo.
+    /// Rows that match equally well keep their tree order.
     fn select_first_available(&mut self) {
         self.selected = None;
-        let is_wanted = |node: &TreeNode| self.search_query.is_empty() || node.repo_info.is_some();
         let first = Section::ALL.into_iter().find_map(|section| {
-            flatten_trees(self.trees(section))
-                .iter()
-                .position(|(node, _, _, _)| is_wanted(node))
-                .map(|index| (section, index))
+            let rows = flatten_trees(self.trees(section));
+            if self.search_query.is_empty() {
+                return (!rows.is_empty()).then_some((section, 0));
+            }
+            rows.iter()
+                .enumerate()
+                .filter_map(|(index, (node, _, _, _))| {
+                    Some((self.search_score(node.repo_info.as_ref()?)?, index))
+                })
+                // The highest score, and of equal ones the earliest row
+                .min_by_key(|&(score, index)| (std::cmp::Reverse(score), index))
+                .map(|(_, index)| (section, index))
         });
         if let Some((section, index)) = first {
             self.select(section, index);
         }
         self.selection_is_auto = true;
+    }
+
+    /// How well a repo matches the search query, if it matches at all. Repos
+    /// are matched against the path shown in the tree.
+    fn search_score(&self, repo: &RepoInfo) -> Option<i64> {
+        self.matcher.fuzzy_match(
+            repo.tree_path.as_deref().unwrap_or(&repo.display_name),
+            &self.search_query,
+        )
     }
 
     /// The given section's rows, flattened for rendering
@@ -689,6 +704,41 @@ mod tests {
         app.clear_search();
         assert_eq!(app.active_section, Section::Workspace);
         assert_eq!(selected_path(&app).as_deref(), Some("github.com"));
+    }
+
+    /// A short query fuzzy-matches repos it was never meant for; the one it
+    /// selects is the one it matches best, not whichever comes first
+    #[test]
+    fn search_selects_the_best_matching_repo() {
+        let mut app = App::new(
+            "workspace".to_string(),
+            vec![repo("example.com/u/other"), repo("example.com/u/proj")],
+            vec![repo("a.org/x/lib"), repo("b.org/x/lib")],
+        );
+
+        // 'p' of "example" and 'r' of "other" match too, but "proj" leads
+        // with the query
+        app.search_query = "pr".to_string();
+        app.filter_repos();
+        assert_eq!(app.count_repos(Section::Workspace), 2);
+        assert_eq!(selected_path(&app).as_deref(), Some("example.com/u/proj"));
+
+        // The selection holds through the rebuild the sync it starts causes
+        app.set_sync_status(
+            Path::new("example.com/u/proj"),
+            RepoOperationStatus::Fetching,
+        );
+        assert_eq!(selected_path(&app).as_deref(), Some("example.com/u/proj"));
+
+        // Equally good matches keep their tree order
+        app.search_query = "lib".to_string();
+        assert_eq!(
+            app.search_score(&repo("a.org/x/lib")),
+            app.search_score(&repo("b.org/x/lib"))
+        );
+        app.filter_repos();
+        assert_eq!(app.active_section, Section::Library);
+        assert_eq!(selected_path(&app).as_deref(), Some("a.org/x/lib"));
     }
 
     #[test]
