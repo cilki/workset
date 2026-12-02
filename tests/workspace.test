@@ -1280,13 +1280,14 @@ testHelpFlag() {
 	echo "$output" | grep -E '^  workset init'
 }
 
-## -h is a short alias for --help, not something that falls through to the TUI
+## -h is a short alias for --help, not something that falls through to the
+## listing
 testHelpShortFlag() {
 	[ "$(workset -h)" = "$(workset --help)" ]
 }
 
 ## --help reports usage from inside a workspace too, where a fall-through
-## would have opened the TUI instead
+## would have listed the working set instead
 testHelpFlagInWorkspace() {
 	newWorkspace
 
@@ -1294,7 +1295,7 @@ testHelpFlagInWorkspace() {
 	workset -h | grep -E '^USAGE:'
 }
 
-## A flag nobody recognizes is reported instead of opening the TUI
+## A flag nobody recognizes is reported instead of listing the working set
 testUnknownFlagFails() {
 	newWorkspace
 
@@ -1305,17 +1306,20 @@ testUnknownFlagFails() {
 	echo "$output" | grep "Unrecognized argument: -x"
 }
 
-## Without a terminal to draw on, a bare 'workset' says so and points at the
-## subcommands, instead of drawing the TUI into a pipe or failing with an
-## OS error that names nothing the user did
-testTuiWithoutTerminalFails() {
+## A bare 'workset' is 'workset list', terminal or not
+testBareCommandLists() {
 	newWorkspace
+	createRepo github.com/user/repo
 
-	output=$(workset 2>&1 </dev/null) && exit 1
-	echo "$output" | grep "The interactive view needs a terminal"
-	echo "$output" | grep "workset list"
-	# Nothing but the explanation: no escape codes drawn into the capture
-	! echo "$output" | grep -q $'\e'
+	output=$(workset </dev/null)
+	[ "$output" = "$(workset list)" ]
+	echo "$output" | grep "^  github.com/user/repo - "
+}
+
+## Outside a workspace there is nothing to list, and a bare 'workset' says so
+testBareCommandOutsideWorkspaceFails() {
+	output=$(workset 2>&1) && exit 1
+	echo "$output" | grep "Not in a workspace"
 }
 
 ## --version prints the version and works outside any workspace

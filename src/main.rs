@@ -420,7 +420,7 @@ fn main() -> Result<ExitCode> {
 
     // Print the usage text and exit. `-h` is handled alongside `--help` so the
     // conventional short form reaches the help instead of falling through to
-    // the TUI, and before loading the workspace so it works anywhere.
+    // the listing, and before loading the workspace so it works anywhere.
     if args.contains(["-h", "--help"]) {
         let is_tty = std::io::stdout().is_terminal();
 
@@ -449,9 +449,9 @@ fn main() -> Result<ExitCode> {
   {cmd}workset{reset} clone <repo pattern>...
   {cmd}workset{reset} restore <repo pattern>...
   {cmd}workset{reset} drop [repo pattern]... [--delete] [--force]
-  {cmd}workset{reset} list
+  {cmd}workset{reset} [list]
 {dim}
-  Without a subcommand, the interactive TUI opens; '?' shows its keybindings.{reset}
+  Without a subcommand, workset runs 'list'.{reset}
 
 {commands_header}
   {subcmd}init{reset}                                 Initialize a workspace in current directory
@@ -495,10 +495,8 @@ fn main() -> Result<ExitCode> {
         );
         // The emblem is drawn with the terminal's own graphics protocol where
         // there is one, and in block characters where there isn't. Everywhere
-        // else -- a pipe, a file, `NO_COLOR`, a build without the TUI -- the
-        // help is the text below and nothing but, byte for byte as it has
-        // always been.
-        #[cfg(feature = "tui")]
+        // else -- a pipe, a file, `NO_COLOR` -- the help is the text below and
+        // nothing but.
         if let Some(emblem) = cilki::terminal::banner(&cilki::emblem::WORKSET, 56, 7) {
             out!("{}", emblem);
             outln!();
@@ -643,10 +641,9 @@ fn main() -> Result<ExitCode> {
                 false
             }
         },
-        // No subcommand: the TUI, unless what we were given was a flag nobody
-        // recognized. Opening the interactive view in answer to `workset -x`
-        // (or a typo like `--helpp`) hides the mistake, and with no terminal
-        // to open it on the user gets an IO error naming nothing they typed.
+        // No subcommand: the listing, unless what we were given was a flag
+        // nobody recognized. Listing in answer to `workset -x` (or a typo like
+        // `--helpp`) would hide the mistake.
         None => match args.finish().first() {
             Some(unexpected) => {
                 eprintln!("Unrecognized argument: {}", unexpected.to_string_lossy());
@@ -654,32 +651,9 @@ fn main() -> Result<ExitCode> {
                 false
             }
             None => {
-                #[cfg(feature = "tui")]
-                {
-                    let workspace = require_workspace!(maybe_workspace);
-                    // The TUI draws to stdout, so with stdout redirected
-                    // (`workset > file`, `workset | less`) it ran invisibly,
-                    // writing escape codes into the pipe while the terminal
-                    // sat blank in raw mode; and with no terminal at all
-                    // (cron, CI, an ssh command) it failed with a bare
-                    // "No such device or address (os error 6)". Either way the
-                    // user asked for something the TUI can't give them, and
-                    // the subcommands can.
-                    if !std::io::stdout().is_terminal() {
-                        eprintln!("The interactive view needs a terminal, and stdout isn't one");
-                        eprintln!(
-                            "Run 'workset list' for the working set's status, or 'workset --help' for usage information"
-                        );
-                        return Ok(ExitCode::FAILURE);
-                    }
-                    // Open TUI for interactive workspace management
-                    workset::tui::run_tui(&workspace)?;
-                    true
-                }
-                #[cfg(not(feature = "tui"))]
-                {
-                    anyhow::bail!("No command provided. TUI feature is disabled.")
-                }
+                let workspace = require_workspace!(maybe_workspace);
+                list_workspace_status(&workspace)?;
+                true
             }
         },
     };

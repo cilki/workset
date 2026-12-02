@@ -5,10 +5,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use tracing::{debug, warn};
 
-pub mod sync;
-#[cfg(feature = "tui")]
-pub mod tui;
-
 /// Represents a pattern that matches one or more repositories. It has the
 /// format: [provider]/<path>.
 #[derive(Debug, Eq, PartialEq)]
@@ -608,56 +604,6 @@ fn locate(path: &Path) -> PathBuf {
         }
     }
     resolved
-}
-
-/// Tree-grouping path derived from a git remote URL, e.g.
-/// "git@github.com:fossable/workset.git" -> "github.com/fossable/workset".
-/// None for URLs without a host (local paths, file://).
-pub fn url_tree_path(url: &str) -> Option<String> {
-    let url = url.trim();
-    let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
-        if !matches!(scheme, "http" | "https" | "ssh" | "git") {
-            return None;
-        }
-        rest.split_once('/')?
-    } else {
-        // scp-like: [user@]host:path — the colon must come before any slash
-        let (host, path) = url.split_once(':')?;
-        if host.contains('/') {
-            return None;
-        }
-        (host, path)
-    };
-
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    let host = host
-        .rsplit_once(':')
-        .filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
-        .map_or(host, |(h, _)| h);
-
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let path = path.trim_end_matches('/');
-    if host.is_empty() || path.is_empty() {
-        return None;
-    }
-    Some(format!("{}/{}", host, path))
-}
-
-/// Tree-grouping path from the repo's origin remote (or its alphabetically
-/// first remote when origin is absent), read via gix without spawning git.
-/// None when the repo has no remotes or the URL has no host.
-pub fn remote_tree_path(repo_path: &Path) -> Option<String> {
-    let repo = gix::open_opts(repo_path, gix::open::Options::isolated()).ok()?;
-    let config = repo.config_snapshot();
-    let url = config
-        .string("remote.origin.url")
-        .or_else(|| {
-            let name = repo.remote_names().into_iter().next()?;
-            config.string(format!("remote.{}.url", name).as_str())
-        })?
-        .to_string();
-    url_tree_path(&url)
 }
 
 /// Repository status information
@@ -1364,13 +1310,6 @@ pub fn format_time_ago(time: std::time::SystemTime) -> String {
     }
 }
 
-/// Get the last modification time for a repository (its last commit time).
-/// Use check_repo_status_and_modification_time to also account for dirty files.
-pub fn get_repo_modification_time(repo_path: &Path) -> Result<std::time::SystemTime> {
-    let repo = gix::open(repo_path)?;
-    get_last_commit_time(&repo)
-}
-
 /// The point in time a commit timestamp of `seconds` relative to the epoch
 /// names, or None when this platform can't represent it.
 ///
@@ -1386,9 +1325,7 @@ pub fn get_repo_modification_time(repo_path: &Path) -> Result<std::time::SystemT
 /// billion years after 1970, which `SystemTime` cannot represent and refuses
 /// by panicking. One commit dated before 1970 anywhere in the workspace was
 /// then enough to take down everything that reports when a repo last changed
-/// — a shell completion exited 101 in the middle of a TAB, and the TUI's scan
-/// thread died with the panic printed over the alternate screen, so no row
-/// ever got a status.
+/// — a shell completion exited 101 in the middle of a TAB.
 fn commit_time(seconds: i64) -> Option<std::time::SystemTime> {
     let distance = std::time::Duration::from_secs(seconds.unsigned_abs());
     if seconds < 0 {
@@ -2269,8 +2206,8 @@ impl Workspace {
     /// skipped rather than failing the listing. So there is no error to
     /// return, and returning one anyway meant every caller had to invent its
     /// own story for a failure that could not happen — `restore` abandoned
-    /// the whole request, `list` silently left the library line out, the TUI
-    /// and the completions substituted an empty library.
+    /// the whole request, `list` silently left the library line out, and the
+    /// completions substituted an empty library.
     pub fn list_library(&self) -> Vec<String> {
         let library_path = self.library_path();
         // The library is walked by [`find_repos`], the same walk the working
@@ -2305,43 +2242,6 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
-
-    #[test]
-    fn url_tree_path_normalizes_remote_urls() {
-        let cases = [
-            (
-                "https://github.com/fossable/workset.git",
-                Some("github.com/fossable/workset"),
-            ),
-            (
-                "https://github.com/fossable/workset",
-                Some("github.com/fossable/workset"),
-            ),
-            (
-                "https://gitlab.com/group/sub/project.git",
-                Some("gitlab.com/group/sub/project"),
-            ),
-            ("http://example.com/a/b/", Some("example.com/a/b")),
-            ("https://user:pass@host/a/b", Some("host/a/b")),
-            (
-                "git@github.com:fossable/workset.git",
-                Some("github.com/fossable/workset"),
-            ),
-            (
-                "ssh://git@host.example:2222/org/repo.git",
-                Some("host.example/org/repo"),
-            ),
-            ("git://host/a/b", Some("host/a/b")),
-            ("file:///srv/git/repo.git", None),
-            ("/home/user/.workset/github.com/foo/bar", None),
-            ("../relative/repo", None),
-            ("~/repos/foo", None),
-            ("", None),
-        ];
-        for (url, expected) in cases {
-            assert_eq!(url_tree_path(url).as_deref(), expected, "url: {url}");
-        }
-    }
 
     #[test]
     fn ordinary_paths_are_printed_as_they_are() {
@@ -3983,39 +3883,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_tree_path_prefers_origin() {
-        let temp_dir = TempDir::new().unwrap();
-        let repo_path = temp_dir.path();
-        gix::init(repo_path).unwrap();
-
-        // No remotes yet
-        assert_eq!(remote_tree_path(repo_path), None);
-
-        let config_path = repo_path.join(".git").join("config");
-        let config = fs::read_to_string(&config_path).unwrap();
-        fs::write(
-            &config_path,
-            format!(
-                "{config}[remote \"backup\"]\n\turl = https://example.com/other/place.git\n\
-                 [remote \"origin\"]\n\turl = git@github.com:fossable/workset.git\n"
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            remote_tree_path(repo_path).as_deref(),
-            Some("github.com/fossable/workset")
-        );
-
-        // Without origin, the first remote is used
-        let config = fs::read_to_string(&config_path).unwrap();
-        fs::write(&config_path, config.replace("\"origin\"", "\"upstream\"")).unwrap();
-        assert_eq!(
-            remote_tree_path(repo_path).as_deref(),
-            Some("example.com/other/place")
-        );
-    }
-
-    #[test]
     fn no_commits_clean_repo_reports_no_modification_time() {
         let temp_dir = TempDir::new().unwrap();
         let repo_path = temp_dir.path();
@@ -4160,7 +4027,6 @@ mod tests {
         // of one that a commit-less repo yields
         let time = mod_time.expect("expected the detached commit's time");
         assert!(time > std::time::SystemTime::UNIX_EPOCH);
-        assert_eq!(get_repo_modification_time(repo_path).unwrap(), time);
     }
 
     /// Every count of seconds a commit object can carry has to come out of the
@@ -4199,8 +4065,7 @@ mod tests {
     /// clock, an importer with a bad date, or a repo that arrived as files
     /// with whoever assembled it choosing what its objects say. Reporting when
     /// such a repo last changed used to panic — a shell completion exited 101
-    /// in the middle of a TAB, and the TUI's scan thread died without giving
-    /// a single row a status — instead of reporting 1969.
+    /// in the middle of a TAB — instead of reporting 1969.
     #[test]
     fn a_repo_whose_commit_predates_the_epoch_is_still_reported() {
         let temp_dir = TempDir::new().unwrap();
@@ -4237,7 +4102,6 @@ mod tests {
         git(&repo, &["update-ref", "HEAD", &commit]);
 
         let dated = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
-        assert_eq!(get_repo_modification_time(&repo).unwrap(), dated);
         assert_eq!(
             check_repo_status_and_modification_time(&repo),
             (RepoStatus::Clean, Some(dated))
@@ -4308,8 +4172,8 @@ mod tests {
                 "a staged {name} is uncommitted work"
             );
 
-            // The TUI reads the status through this second entry point, which
-            // walks the same changes to date the row, so it must agree
+            // Completions read the status through this second entry point,
+            // which walks the same changes to date the repo, so it must agree
             let (status, mod_time) = check_repo_status_and_modification_time(repo_path);
             assert_eq!(status, RepoStatus::Dirty, "staged {name}, with its time");
             assert!(
