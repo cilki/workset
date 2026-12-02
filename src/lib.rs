@@ -1,8 +1,12 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 use tracing::{debug, warn};
 
 /// Represents a pattern that matches one or more repositories. It has the
@@ -411,7 +415,13 @@ fn edited_config(config: &gix::bstr::BStr, bare: Option<bool>) -> Result<gix::bs
 /// a script sets so that a repo it can't reach fails instead of waiting on a
 /// prompt. The repo being created has no configuration of its own yet, so
 /// nothing in it can be untrusted.
-pub fn gix_clone(url: &str, dest: &Path) -> Result<gix::Repository> {
+///
+/// Raising `should_interrupt` asks the clone to stop at the next object it
+/// receives or file it writes. That is a request and not a result: the fetch
+/// answers it with an error, but a checkout that was cut short still returns
+/// the repository, so a caller that raises the flag has to read it back to
+/// know whether what it was handed is whole.
+pub fn gix_clone(url: &str, dest: &Path, should_interrupt: &AtomicBool) -> Result<gix::Repository> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -423,13 +433,21 @@ pub fn gix_clone(url: &str, dest: &Path) -> Result<gix::Repository> {
         gix::create::Options::default(),
         gix::open::Options::default(),
     )?;
-    let should_interrupt = std::sync::atomic::AtomicBool::new(false);
     let (mut prepare_checkout, _) =
-        prepare_fetch.fetch_then_checkout(gix::progress::Discard, &should_interrupt)?;
-    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, &should_interrupt)?;
+        prepare_fetch.fetch_then_checkout(gix::progress::Discard, should_interrupt)?;
+    let (repo, _) = prepare_checkout.main_worktree(gix::progress::Discard, should_interrupt)?;
 
     Ok(repo)
 }
+
+/// How often a clone in flight is checked for having been interrupted
+const INTERRUPT_POLL: Duration = Duration::from_millis(25);
+
+/// How long an interrupted clone is given to stop by itself before what it
+/// made is taken from under it. One that is receiving objects or writing
+/// files notices within a few of them; one that is waiting — on a server
+/// that has gone quiet, or on the user at a credential prompt — never does.
+const INTERRUPT_GRACE: Duration = Duration::from_millis(250);
 
 /// Rewrite `core.bare` in the given git directory's own config file, dropping
 /// any `core.worktree` along with it. The library keeps its copies bare and a
@@ -1989,8 +2007,61 @@ impl Workspace {
     /// mistyped pattern, a private repo, a remote that is down — has to take
     /// them back out on the way, or a typo leaves a piece of workspace behind
     /// for good.
-    pub fn clone_into(&self, url: &str, dest: &Path) -> Result<()> {
-        gix_clone(url, dest).map(|_| ()).inspect_err(|_| {
+    ///
+    /// So does a clone the user gives up on, which is what raising
+    /// `interrupted` says has happened. The repo is made at `dest` before
+    /// anything is fetched into it, so a process that simply died on Ctrl-C
+    /// left a git directory with no commits behind: `list` showed it as a
+    /// repo, a `drop` stored it in the library, and running the same clone
+    /// again was refused because the repo was "already in the workspace".
+    /// The usual way there is a mistyped name — a forge answers a repo that
+    /// doesn't exist by asking who you are, and Ctrl-C is the answer.
+    ///
+    /// The clone runs on a thread of its own so that this one can still act
+    /// when the clone can't: a clone blocked on that prompt, or on a server
+    /// that has stopped sending, never looks at the flag. It is given a
+    /// moment to stop by itself and is abandoned if it doesn't, and either
+    /// way an interrupted clone ends as an error with nothing left at `dest`.
+    /// The caller is expected to end the process once this returns.
+    pub fn clone_into(&self, url: &str, dest: &Path, interrupted: &Arc<AtomicBool>) -> Result<()> {
+        // Only a directory this clone makes is this clone's to take back
+        let made_here = dest.symlink_metadata().is_err();
+
+        let (done, outcome) = std::sync::mpsc::channel();
+        {
+            let (url, dest, interrupted) = (url.to_owned(), dest.to_owned(), interrupted.clone());
+            std::thread::spawn(move || {
+                // Nobody is listening once the clone has been abandoned
+                let _ = done.send(gix_clone(&url, &dest, &interrupted).map(drop));
+            });
+        }
+
+        let mut stopping_for = Duration::ZERO;
+        let result = loop {
+            match outcome.recv_timeout(INTERRUPT_POLL) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Disconnected) => break Err(anyhow!("the clone panicked")),
+                Err(RecvTimeoutError::Timeout) if !interrupted.load(Ordering::SeqCst) => {}
+                Err(RecvTimeoutError::Timeout) if stopping_for < INTERRUPT_GRACE => {
+                    stopping_for += INTERRUPT_POLL;
+                }
+                // Still going, so still waiting on something: abandoned
+                Err(RecvTimeoutError::Timeout) => break Ok(()),
+            }
+        };
+
+        // Whatever the clone made of it: a checkout that was cut short
+        // reports success, and so does a clone that was abandoned
+        let result = if interrupted.load(Ordering::SeqCst) {
+            if made_here {
+                let _ = std::fs::remove_dir_all(dest);
+            }
+            Err(anyhow!("interrupted"))
+        } else {
+            result
+        };
+
+        result.inspect_err(|_| {
             prune_empty_dirs(&self.path, dest, std::env::current_dir().ok().as_deref())
         })
     }
@@ -3624,13 +3695,97 @@ mod tests {
             workspace
                 .clone_into(
                     &nowhere.to_string_lossy(),
-                    &root.join("github.com/user/typo")
+                    &root.join("github.com/user/typo"),
+                    &Arc::default()
                 )
                 .is_err()
         );
 
         assert!(!root.join("github.com").exists());
         assert!(root.is_dir());
+        assert!(workspace.library_path().is_dir());
+    }
+
+    /// A clone the user gave up on has nothing to show for itself either,
+    /// however far it got: the repo is made before anything is fetched into
+    /// it, and a checkout that was cut short reports success.
+    #[test]
+    fn an_interrupted_clone_leaves_nothing_behind() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let root = workspace.path.clone();
+        let dest = root.join("example.com/user/repo");
+
+        let source = temp_dir.path().join("source");
+        repo_with_a_commit(&source);
+        fs::write(source.join("tracked.txt"), "tracked").unwrap();
+        git(&source, &["add", "tracked.txt"]);
+        git(&source, &["commit", "--quiet", "-m", "two"]);
+        let url = source.to_string_lossy();
+
+        // Left alone, this is a clone that works
+        workspace.clone_into(&url, &dest, &Arc::default()).unwrap();
+        assert!(dest.join("tracked.txt").is_file());
+        fs::remove_dir_all(root.join("example.com")).unwrap();
+
+        let interrupted = Arc::new(AtomicBool::new(true));
+        let error = workspace.clone_into(&url, &dest, &interrupted).unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        assert!(!root.join("example.com").exists());
+        assert!(workspace.library_path().is_dir());
+    }
+
+    /// A clone that is waiting never looks up to see that it was interrupted:
+    /// on a server that has gone quiet here, on the user at a credential
+    /// prompt in real life — which is where a mistyped repo name ends up, and
+    /// where Ctrl-C used to leave an empty repo in the workspace. It is
+    /// abandoned, and what it had made is removed for it.
+    #[test]
+    fn an_interrupted_clone_that_is_waiting_is_abandoned() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let root = workspace.path.clone();
+        let dest = root.join("example.com/user/repo");
+
+        // A server that takes the connection and never answers. The clone
+        // is interrupted once it has connected, by which time it has made
+        // its repo; the deadline is only there so that a clone which never
+        // connects fails this test instead of hanging it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/user/repo", listener.local_addr().unwrap());
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let server = {
+            let interrupted = interrupted.clone();
+            std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let connection = loop {
+                    match listener.accept() {
+                        Ok(connection) => break Some(connection),
+                        Err(_) if std::time::Instant::now() > deadline => break None,
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                };
+                interrupted.store(true, Ordering::SeqCst);
+                // Held open, so the clone goes on waiting, until it is joined
+                (connection, std::time::Instant::now())
+            })
+        };
+
+        let error = workspace.clone_into(&url, &dest, &interrupted).unwrap_err();
+        let (connection, interrupted_at) = server.join().unwrap();
+        assert!(connection.is_some(), "the clone never connected");
+        // Abandoned, not waited out: the request gives up by itself in the
+        // end, half a minute later
+        assert!(interrupted_at.elapsed() < Duration::from_secs(10));
+        assert_eq!(error.to_string(), "interrupted");
+        assert!(!root.join("example.com").exists());
         assert!(workspace.library_path().is_dir());
     }
 

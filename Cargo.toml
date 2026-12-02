@@ -19,6 +19,7 @@ gix = { version = "0.91.0", features = [
   "blocking-http-transport-reqwest-rust-tls",
 ] }
 pico-args = "0.5"
+signal-hook = { version = "0.4", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

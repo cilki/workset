@@ -511,6 +511,55 @@ testCloneUrlOfDotlessHost() {
 	[ -f localhost:3000/user/repo/file0.txt ]
 }
 
+## A clone that is interrupted takes back the repo it had made. The repo is
+## made before anything is fetched into it, so a clone killed where it stood
+## left an empty one behind: 'list' showed it, a drop stored it, and running
+## the clone again was refused because the repo was "already in the
+## workspace". The remote here takes the connection and never answers, which
+## is as far as a clone gets when a forge asks who you are — the answer to a
+## mistyped repo name, and where Ctrl-C usually lands.
+testCloneInterruptedLeavesNothing() {
+	newWorkspace
+	# The branch is named because the remote's HEAD decides what a clone
+	# checks out, and git's own default isn't 'main' everywhere
+	git init -q --bare -b main "$PWD/../remote.git"
+	createRepo ../seed 1
+	git -C ../seed push -q "$PWD/../remote.git" main
+
+	export GIT_CONFIG_GLOBAL="$PWD/../gitconfig"
+	git config --global url."file://$PWD/../remote.git".insteadOf \
+		https://example.invalid/user/quiet
+
+	# Stands in for the program that serves the remote, and says nothing
+	# for as long as there is a clone waiting on it
+	mkdir ../bin
+	printf '%s\n' '#!/bin/sh' \
+		'while kill -0 "$PPID" 2>/dev/null; do sleep 0.1; done' \
+		>../bin/git-upload-pack
+	chmod +x ../bin/git-upload-pack
+
+	PATH="$PWD/../bin:$PATH" workset clone example.invalid/user/quiet &
+	pid=$!
+	until [ -d example.invalid/user/quiet/.git ]; do
+		# A clone that ended by itself was never waiting to be interrupted
+		kill -0 "$pid"
+		sleep 0.05
+	done
+
+	kill -TERM "$pid"
+	status=0
+	wait "$pid" || status=$?
+	# Ended by the signal as far as the shell can tell, not by an exit of
+	# workset's own
+	[ "$status" -eq 143 ]
+	[ ! -e example.invalid ]
+	workset list | grep "^No repositories found in workspace"
+
+	# So the clone can simply be run again
+	workset clone example.invalid/user/quiet | grep "^Cloned example.invalid/user/quiet$"
+	[ -f example.invalid/user/quiet/file0.txt ]
+}
+
 ## The commands that take no pattern say so instead of ignoring one
 testArgumentlessCommandsRejectExtraArguments() {
 	newWorkspace

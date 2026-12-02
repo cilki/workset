@@ -2,6 +2,8 @@ use anyhow::Result;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tracing::level_filters::LevelFilter;
 use workset::{Workspace, quote_path};
@@ -65,9 +67,69 @@ macro_rules! out {
     ($($arg:tt)*) => { crate::write_out(format_args!($($arg)*)) };
 }
 
+/// A signal asking workset to stop — Ctrl-C, a closed terminal, a `kill` —
+/// held back for as long as it takes the clone in flight to remove what it
+/// has made so far.
+///
+/// Left to its default, the signal ends the process wherever it happens to
+/// be, and a clone makes its repo before fetching anything into it; see
+/// [`Workspace::clone_into`] for what that left in the workspace.
+struct Interrupt {
+    /// Raised by the first signal, and what a clone watches to know it is
+    /// no longer wanted
+    requested: Arc<AtomicBool>,
+    /// The signal that raised it, or 0 while there hasn't been one
+    signal: Arc<AtomicUsize>,
+}
+
+impl Interrupt {
+    /// Start holding back the signals that end a process.
+    fn listen() -> Result<Self> {
+        let interrupt = Self {
+            requested: Arc::default(),
+            signal: Arc::default(),
+        };
+
+        let mut signals = signal_hook::consts::TERM_SIGNALS.to_vec();
+        #[cfg(unix)]
+        signals.push(signal_hook::consts::SIGHUP);
+
+        for signal in signals {
+            // The actions for a signal run in the order they were registered,
+            // so this one reads the flag as the signal *before* left it. A
+            // second signal therefore has its default effect at once: the
+            // way out when cleaning up is itself what is taking too long.
+            signal_hook::flag::register_conditional_default(signal, interrupt.requested.clone())?;
+            signal_hook::flag::register_usize(signal, interrupt.signal.clone(), signal as usize)?;
+            signal_hook::flag::register(signal, interrupt.requested.clone())?;
+        }
+
+        Ok(interrupt)
+    }
+
+    /// Give the signal that was held back its default effect, which ends the
+    /// process. Does nothing when there hasn't been one.
+    ///
+    /// Dying of the signal, rather than exiting with a status of our own,
+    /// is what tells the shell the command was interrupted: a loop running
+    /// `workset clone` stops instead of moving on to its next repo, and the
+    /// terminal is put back the way it was — which matters when the clone
+    /// that was abandoned had switched echo off for a password.
+    fn deliver(&self) {
+        let signal = self.signal.load(Ordering::SeqCst);
+        if signal != 0 {
+            let _ = signal_hook::low_level::emulate_default_handler(signal as std::ffi::c_int);
+        }
+    }
+}
+
 /// Clone a repository. Returns false when the repo was not cloned because it
 /// is already in the workspace or the library.
-fn clone_repo(workspace: &Workspace, pattern: &workset::RepoPattern) -> Result<bool> {
+fn clone_repo(
+    workspace: &Workspace,
+    pattern: &workset::RepoPattern,
+    interrupted: &Arc<AtomicBool>,
+) -> Result<bool> {
     let repo_path = workspace.repo_path(pattern)?;
 
     // Check if repo already exists in workspace
@@ -96,7 +158,7 @@ fn clone_repo(workspace: &Workspace, pattern: &workset::RepoPattern) -> Result<b
         outln!("Cloning {}", quote_path(&clone_url));
 
         // TODO show progress
-        workspace.clone_into(&clone_url, &repo_path)?;
+        workspace.clone_into(&clone_url, &repo_path, interrupted)?;
 
         outln!("Cloned {}", quote_path(&pattern.full_path()));
         Ok(true)
@@ -602,9 +664,14 @@ fn main() -> Result<ExitCode> {
                     eprintln!("Usage: workset clone <pattern>...");
                     false
                 } else {
+                    let interrupt = Interrupt::listen()?;
                     for_each_pattern(&patterns, "clone", |requested| {
                         let Ok(pattern) = requested.parse::<workset::RepoPattern>();
-                        clone_repo(&workspace, &pattern)
+                        let cloned = clone_repo(&workspace, &pattern, &interrupt.requested);
+                        // By now an interrupted clone has taken back what it
+                        // made, so the signal can end the request
+                        interrupt.deliver();
+                        cloned
                     })
                 }
             }
