@@ -165,6 +165,10 @@ branch or stash you made inside the submodule lives, `--delete` keeps the repo
 (`a submodule holds unpushed commits`) while any submodule holds commits its
 remotes don't, unless you pass `--force` as well.
 
+A sparse checkout stays sparse: its patterns live under `.git` too, so a
+restore checks out only the files they select, as `git sparse-checkout` left
+them.
+
 A repository **workset** can't read at all is kept too, and reported as
 `✗ unreadable` by `list`. Not every repository git can write can be read by the
 library **workset** uses, so rather than guess at what such a repo holds, it is

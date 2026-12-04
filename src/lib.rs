@@ -573,6 +573,32 @@ fn check_out_worktree(worktree: &Path, git_dir: &Path) -> Result<()> {
         repo.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)?;
     options.destination_is_initially_empty = true;
 
+    // A sparse checkout's patterns and config travel with the git directory,
+    // so they still describe the worktree the user chose. Applied here, the
+    // files they leave out stay out and are marked skip-worktree, as git
+    // marks them; ignored, every file came back and the patterns no longer
+    // matched what was on disk.
+    if repo
+        .config_snapshot()
+        .boolean("core.sparseCheckout")
+        .unwrap_or(false)
+        && let Some(patterns) = gix::worktree::sparse::read_patterns(repo.git_dir())?
+    {
+        gix::worktree::sparse::apply_patterns(
+            &mut index,
+            &patterns,
+            &repo.git_dir().join("info/sparse-checkout"),
+            repo.config_snapshot()
+                .boolean("core.sparseCheckoutCone")
+                .unwrap_or(false),
+            if options.fs.ignore_case {
+                gix::glob::pattern::Case::Fold
+            } else {
+                gix::glob::pattern::Case::Sensitive
+            },
+        )?;
+    }
+
     gix::worktree::state::checkout(
         &mut index,
         worktree.to_owned(),
@@ -4842,6 +4868,57 @@ mod tests {
         assert_eq!(check_repo_status(&repo), RepoStatus::Clean);
         assert_eq!(git(&mid, &["status", "--porcelain"]), "");
         assert_eq!(git(&mid.join("deep/inner"), &["status", "--porcelain"]), "");
+    }
+
+    /// A sparse checkout's patterns and config travel into the library with
+    /// the git directory, but a restore used to check out every file anyway
+    /// and clear their skip-worktree bits, so the repo came back full while
+    /// still configured sparse. It comes back with only what the patterns
+    /// select, in cone and non-cone mode alike, as git would check it out.
+    #[test]
+    fn restore_keeps_a_sparse_checkout_sparse() {
+        for (mode, set) in [
+            ("cone", &["--cone", "src/kept"][..]),
+            ("no-cone", &["--no-cone", "/src/kept/", "/top.txt"][..]),
+        ] {
+            let temp_dir = TempDir::new().unwrap();
+            let workspace = Workspace {
+                path: temp_dir.path().join("ws"),
+            };
+            fs::create_dir_all(workspace.library_path()).unwrap();
+
+            let repo = workspace.path.join("sparse");
+            repo_with_a_commit(&repo);
+            for file in ["top.txt", "src/kept/a.rs", "src/skipped/b.rs", "docs/c.md"] {
+                let path = repo.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, file).unwrap();
+            }
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "--quiet", "-m", "tree"]);
+            let mut args = vec!["sparse-checkout", "set"];
+            args.extend_from_slice(set);
+            git(&repo, &args);
+            let files_before = git(&repo, &["ls-files", "-v"]);
+            assert!(!repo.join("docs").exists(), "{mode}");
+
+            let pattern = "sparse".parse::<RepoPattern>().unwrap();
+            let report = workspace.drop(&pattern, false, false).unwrap();
+            assert_eq!(report.dropped, vec!["sparse".to_string()], "{mode}");
+            workspace.restore_from_library("sparse").unwrap();
+
+            assert_eq!(git(&repo, &["ls-files", "-v"]), files_before, "{mode}");
+            assert!(repo.join("top.txt").is_file(), "{mode}");
+            assert!(repo.join("src/kept/a.rs").is_file(), "{mode}");
+            assert!(!repo.join("src/skipped").exists(), "{mode}");
+            assert!(!repo.join("docs").exists(), "{mode}");
+            assert_eq!(check_repo_status(&repo), RepoStatus::Clean, "{mode}");
+
+            // And widening it again brings the rest back, as it would have
+            git(&repo, &["sparse-checkout", "disable"]);
+            assert!(repo.join("docs/c.md").is_file(), "{mode}");
+            assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{mode}");
+        }
     }
 
     /// A repo dropped into the library, then replaced in the workspace by a
