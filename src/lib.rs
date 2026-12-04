@@ -591,6 +591,113 @@ fn check_out_worktree(worktree: &Path, git_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check every initialized submodule of the repo at `worktree` back out of
+/// its git directory, and theirs in turn, the way `git submodule update`
+/// would without fetching anything.
+///
+/// A submodule's git directory lives under the parent's `.git/modules`, so it
+/// travels into the library and back with the parent; its checkout is part of
+/// the parent's worktree, which a drop deletes and [`check_out_worktree`]
+/// brings back only as the empty directory a gitlink checks out to. Without
+/// this the restored repo read as clean while every submodule sat empty and
+/// uninitialized, and the first sign was a build that couldn't find its
+/// sources.
+///
+/// Each submodule is checked out at its own `HEAD` — what the user had there
+/// when the repo was dropped — and a submodule that was never initialized
+/// (no git directory) is left empty, as it was. This is best effort: the
+/// parent is already restored, so a submodule that can't be checked out is
+/// logged and left empty rather than failing the restore.
+fn check_out_submodules(worktree: &Path) {
+    let repo = match gix::open_opts(worktree, gix::open::Options::isolated()) {
+        Ok(repo) => repo,
+        Err(e) => {
+            warn!(repo = %worktree.display(), error = %e, "Failed to open repository for its submodules");
+            return;
+        }
+    };
+    let submodules = match repo.submodules() {
+        Ok(Some(submodules)) => submodules,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(repo = %worktree.display(), error = %e, "Failed to read submodules");
+            return;
+        }
+    };
+    for submodule in submodules {
+        match check_out_submodule(worktree, &submodule) {
+            Ok(Some(checkout)) => check_out_submodules(&checkout),
+            Ok(None) => {}
+            Err(e) => {
+                warn!(repo = %worktree.display(), submodule = %submodule.name(), error = %e, "Failed to check out submodule");
+            }
+        }
+    }
+}
+
+/// Check one submodule of the repo at `worktree` out of its git directory,
+/// returning where it was checked out, or `None` if there was nothing to do.
+fn check_out_submodule(worktree: &Path, submodule: &gix::Submodule<'_>) -> Result<Option<PathBuf>> {
+    // Validated by gix: a name can't climb out of `.git/modules`
+    let git_dir = submodule.git_dir()?;
+    if !git_dir.join("HEAD").is_file() {
+        // Never initialized, so there is nothing to check out from
+        return Ok(None);
+    }
+
+    // Validated by gix too, as relative and staying inside the worktree
+    let path = gix::path::from_bstring(submodule.path()?)?;
+    let checkout = worktree.join(&path);
+
+    // Only the empty directory the parent's checkout made for the gitlink is
+    // the submodule's to fill. Anything else — no directory, a file, a link,
+    // a directory with something in it — is not a checkout of this submodule,
+    // and a path that resolves outside the worktree through a link the
+    // parent's checkout wrote is somewhere this restore may not write.
+    let is_empty_dir = std::fs::symlink_metadata(&checkout).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(&checkout).is_ok_and(|mut entries| entries.next().is_none());
+    if !is_empty_dir {
+        return Ok(None);
+    }
+    let real_checkout = std::fs::canonicalize(&checkout)?;
+    if !real_checkout.starts_with(std::fs::canonicalize(worktree)?) {
+        bail!("{} leads outside the repository", path.display());
+    }
+
+    // The `.git` file `git submodule update` writes: relative, so the repo
+    // keeps working wherever the workspace is moved. A nested submodule's git
+    // directory is inside its parent submodule's, not below its checkout, so
+    // the way there is worked out from where both really are.
+    let real_git_dir = std::fs::canonicalize(&git_dir)?;
+    let common = real_checkout
+        .ancestors()
+        .find(|ancestor| real_git_dir.starts_with(ancestor))
+        .ok_or_else(|| {
+            anyhow!(
+                "{} shares no directory with its checkout",
+                git_dir.display()
+            )
+        })?;
+    let mut target = PathBuf::new();
+    for _ in real_checkout.strip_prefix(common)?.components() {
+        target.push("..");
+    }
+    target.push(real_git_dir.strip_prefix(common)?);
+    std::fs::write(
+        checkout.join(".git"),
+        format!("gitdir: {}\n", target.display()),
+    )?;
+
+    if let Err(e) = check_out_worktree(&checkout, &git_dir) {
+        // Back to the empty directory it was, rather than a `.git` file
+        // pointing at a checkout that never happened
+        let _ = std::fs::remove_dir_all(&checkout);
+        let _ = std::fs::create_dir(&checkout);
+        return Err(e);
+    }
+    Ok(Some(checkout))
+}
+
 /// Whether the user spelled `pattern` as a path — absolute, or starting with
 /// `./` or `../` — and so said where in the filesystem to look, rather than
 /// giving a `[provider]/<path>` pattern to match.
@@ -2251,6 +2358,7 @@ impl Workspace {
             prune_empty_dirs(&self.path, &dest, cwd.as_deref());
             return Err(e);
         }
+        check_out_submodules(&dest);
 
         // The entry's directories in the library existed only to hold it, the
         // same way its workspace directories do for a drop: left in place,
@@ -4647,6 +4755,93 @@ mod tests {
         let report = workspace.drop(&pattern, true, true).unwrap();
         assert_eq!(report.dropped, vec!["parent".to_string()]);
         assert!(!repo.exists());
+    }
+
+    /// A submodule's checkout is part of the parent's worktree, which a drop
+    /// deletes, while its git directory travels with the parent's `.git`. A
+    /// restore used to bring back only the empty directory a gitlink checks
+    /// out to, leaving every submodule uninitialized while the parent read
+    /// clean. It is checked back out now — nested ones too, each at the
+    /// `HEAD` it had — and one that was never initialized stays empty.
+    #[test]
+    fn restore_checks_initialized_submodules_back_out() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let add_submodule = |repo: &Path, url: &Path, path: &str| {
+            git(
+                repo,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "--quiet",
+                    &url.to_string_lossy(),
+                    path,
+                ],
+            );
+            git(repo, &["commit", "--quiet", "-m", path]);
+        };
+
+        // inner <- middle (at deep/inner) <- parent (at vendor/middle), and a
+        // second submodule of the parent that is never initialized
+        let inner = temp_dir.path().join("inner");
+        repo_with_a_commit(&inner);
+        fs::write(inner.join("source.c"), "int main;\n").unwrap();
+        git(&inner, &["add", "source.c"]);
+        git(&inner, &["commit", "--quiet", "-m", "source"]);
+        let middle = temp_dir.path().join("middle");
+        repo_with_a_commit(&middle);
+        add_submodule(&middle, &inner, "deep/inner");
+        let repo = workspace.path.join("parent");
+        repo_with_a_commit(&repo);
+        add_submodule(&repo, &middle, "vendor/middle");
+        add_submodule(&repo, &inner, "vendor/idle");
+        git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--quiet",
+                "--init",
+                "--recursive",
+                "vendor/middle",
+            ],
+        );
+        git(&repo, &["submodule", "deinit", "--quiet", "vendor/idle"]);
+        fs::remove_dir_all(repo.join(".git/modules/vendor/idle")).unwrap();
+        // On a branch, which `git submodule update` would have detached
+        let mid = repo.join("vendor/middle");
+        git(&mid, &["checkout", "--quiet", "-B", "work"]);
+        let status_before = git(&repo, &["submodule", "status", "--recursive"]);
+
+        let pattern = "parent".parse::<RepoPattern>().unwrap();
+        let report = workspace.drop(&pattern, false, false).unwrap();
+        assert_eq!(report.dropped, vec!["parent".to_string()]);
+        workspace.restore_from_library("parent").unwrap();
+
+        assert_eq!(
+            git(&repo, &["submodule", "status", "--recursive"]),
+            status_before
+        );
+        assert_eq!(
+            fs::read_to_string(mid.join("deep/inner/source.c")).unwrap(),
+            "int main;\n"
+        );
+        assert_eq!(git(&mid, &["branch", "--show-current"]), "work");
+        assert_eq!(
+            fs::read_to_string(mid.join(".git")).unwrap(),
+            "gitdir: ../../.git/modules/vendor/middle\n"
+        );
+        assert_eq!(fs::read_dir(repo.join("vendor/idle")).unwrap().count(), 0);
+        assert_eq!(check_repo_status(&repo), RepoStatus::Clean);
+        assert_eq!(git(&mid, &["status", "--porcelain"]), "");
+        assert_eq!(git(&mid.join("deep/inner"), &["status", "--porcelain"]), "");
     }
 
     /// A repo dropped into the library, then replaced in the workspace by a

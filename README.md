@@ -155,34 +155,15 @@ replace the library's copy, and with it whatever that copy held. `--force`
 replaces it; `--delete` discards the workspace copy and leaves the library's
 alone.
 
-A submodule is half-kept. Its git directory lives under the parent's `.git`, so
-it travels into the library with everything else, but its checkout is part of
-the parent's working tree, which the drop deletes. A round trip therefore brings
-the submodule's history back and leaves its directory empty, and neither `list`
-nor `git status` in the parent points that out — both call the repo clean.
-`git submodule update` fills the directory in again from the git directory that
-came back, without fetching anything. Because that git directory is the only
-place a branch or stash you made inside the submodule lives, `--delete` keeps
-the repo (`a submodule holds unpushed commits`) while any submodule holds
-commits its remotes don't, unless you pass `--force` as well:
-
-```sh
-❯ git -C github.com/jqlang/jq submodule update --init
-Submodule path 'vendor/oniguruma': checked out '4ef89209a239c1aea328cf13c05a2807e5c146d1'
-
-❯ workset drop ./github.com/jqlang/jq
-  github.com/jqlang/jq - ✓ dropped
-❯ workset restore jq
-Restored github.com/jqlang/jq
-
-# The submodule's directory came back empty, and git calls it uninitialized
-❯ ls -A github.com/jqlang/jq/vendor/oniguruma
-❯ git -C github.com/jqlang/jq submodule status
--4ef89209a239c1aea328cf13c05a2807e5c146d1 vendor/oniguruma
-
-❯ git -C github.com/jqlang/jq submodule update
-Submodule path 'vendor/oniguruma': checked out '4ef89209a239c1aea328cf13c05a2807e5c146d1'
-```
+Submodules come back the way you left them. A submodule's git directory lives
+under the parent's `.git`, so it travels into the library with everything else,
+and a restore checks each initialized submodule (nested ones included) back out
+of it at the commit or branch it had, without fetching anything. Ignored files
+inside a submodule are lost the same way the parent's are, and a submodule you
+never initialized stays empty. Because that git directory is the only place a
+branch or stash you made inside the submodule lives, `--delete` keeps the repo
+(`a submodule holds unpushed commits`) while any submodule holds commits its
+remotes don't, unless you pass `--force` as well.
 
 A repository **workset** can't read at all is kept too, and reported as
 `✗ unreadable` by `list`. Not every repository git can write can be read by the
