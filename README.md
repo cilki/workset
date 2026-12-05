@@ -227,6 +227,24 @@ through the same link.
   github.com/jqlang/jq - ⚠ kept (git directory is a symlink to somewhere else, replace the link with the git directory it points at)
 ```
 
+Neither does a repo whose objects another repo borrows. `git clone --shared` and
+`git clone --reference` make a repo that reads objects out of the original's git
+directory (listed in its `objects/info/alternates`) instead of keeping copies,
+so taking that git directory away would break the clone, whether it's in the
+workspace or the library. Have the clone copy what it borrows first:
+
+```sh
+❯ git clone --shared github.com/jqlang/jq jq-experiment
+
+❯ workset drop --force github.com/jqlang/jq
+  github.com/jqlang/jq - ⚠ kept (1 other repo borrows its objects, run 'git repack -a -d' in it and delete its objects/info/alternates first)
+
+❯ git -C jq-experiment repack -a -d && rm jq-experiment/.git/objects/info/alternates
+
+❯ workset drop github.com/jqlang/jq
+  github.com/jqlang/jq - ✓ dropped
+```
+
 Every command reports what it did and exits non-zero when it couldn't do all of
 it, so `workset` composes with other commands:
 

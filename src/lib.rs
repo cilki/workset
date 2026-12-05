@@ -860,6 +860,15 @@ pub enum DropBlocker {
     /// deleting it) leaves every one of them pointing at a gitdir that isn't
     /// there any more.
     MainWorktree(usize),
+
+    /// This many other repos, in the workspace or the library, read objects
+    /// out of this repo's git directory through `objects/info/alternates`:
+    /// what `git clone --shared` and `git clone --reference` leave behind.
+    /// They hold no copy of what they borrow, so moving the git directory
+    /// into the library leaves each of them unreadable ("bad object HEAD"),
+    /// and deleting it destroys their history for good. What would be lost
+    /// is theirs, not this repo's, so `--force` can't decide it.
+    LentObjects(usize),
 }
 
 impl DropBlocker {
@@ -883,6 +892,12 @@ impl DropBlocker {
             Self::LinkedGitDir => "replace the link with the git directory it points at",
             Self::MainWorktree(1) => "remove it with 'git worktree remove' first",
             Self::MainWorktree(_) => "remove them with 'git worktree remove' first",
+            Self::LentObjects(1) => {
+                "run 'git repack -a -d' in it and delete its objects/info/alternates first"
+            }
+            Self::LentObjects(_) => {
+                "run 'git repack -a -d' in each and delete their objects/info/alternates first"
+            }
         }
     }
 }
@@ -908,6 +923,8 @@ impl std::fmt::Display for DropBlocker {
             Self::MainWorktree(count) => {
                 write!(f, "git directory shared with {} linked worktrees", count)
             }
+            Self::LentObjects(1) => f.write_str("1 other repo borrows its objects"),
+            Self::LentObjects(count) => write!(f, "{} other repos borrow its objects", count),
         }
     }
 }
@@ -1015,6 +1032,67 @@ fn live_linked_worktrees(git_dir: &Path) -> usize {
             std::fs::read_to_string(entry.path().join("gitdir"))
                 .is_ok_and(|gitdir| Path::new(gitdir.trim()).exists())
         })
+        .count()
+}
+
+/// The object directory of a repo the workspace walk found
+fn objects_dir(repo: &Path, kind: RepoKind) -> PathBuf {
+    match kind {
+        RepoKind::Worktree => repo.join(".git").join("objects"),
+        RepoKind::Bare => repo.join("objects"),
+    }
+}
+
+/// How many alternates deep git follows a chain of borrowed object
+/// directories before it stops reading them
+const MAX_ALTERNATE_DEPTH: usize = 5;
+
+/// Every object directory that the one at `objects` reads objects from besides
+/// itself, resolved to its canonical path: the entries of its
+/// `info/alternates`, and theirs in turn, the way git reads them. A relative
+/// entry is relative to the object directory naming it. An entry that doesn't
+/// resolve names nothing anyone could take away, so it is left out.
+fn borrowed_object_dirs(objects: &Path) -> Vec<PathBuf> {
+    let mut borrowed: Vec<PathBuf> = Vec::new();
+    let mut pending = vec![(objects.to_path_buf(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        if depth > MAX_ALTERNATE_DEPTH {
+            continue;
+        }
+        let Ok(alternates) = std::fs::read_to_string(dir.join("info").join("alternates")) else {
+            continue;
+        };
+        for line in alternates.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Ok(lender) = std::fs::canonicalize(dir.join(line))
+                && !borrowed.contains(&lender)
+            {
+                borrowed.push(lender.clone());
+                pending.push((lender, depth + 1));
+            }
+        }
+    }
+    borrowed
+}
+
+/// One repo that reads objects out of other repos' git directories: its own
+/// object directory, and every one it borrows from, all canonical
+struct ObjectLoan {
+    borrower: PathBuf,
+    lenders: Vec<PathBuf>,
+}
+
+/// How many of `loans` are taken out against the git directory of the
+/// worktree at `repo`: the repos that would lose objects if it went away.
+fn borrowers_of(repo: &Path, loans: &[ObjectLoan]) -> usize {
+    let Ok(objects) = std::fs::canonicalize(objects_dir(repo, RepoKind::Worktree)) else {
+        return 0;
+    };
+    loans
+        .iter()
+        .filter(|loan| loan.borrower != objects && loan.lenders.contains(&objects))
         .count()
 }
 
@@ -1989,10 +2067,34 @@ impl Workspace {
     /// Drop each of `repos`, recording what happened to every one of them.
     fn drop_repos(&self, repos: Vec<PathBuf>, delete: bool, force: bool) -> Result<DropReport> {
         let mut report = DropReport::default();
+        // Read once, before anything moves: a borrower dropped earlier in
+        // this same request goes on borrowing from the same place, now from
+        // inside the library
+        let loans = self.object_loans();
         for repo in repos {
-            self.drop_repo(&repo, delete, force, &mut report)?;
+            self.drop_repo(&repo, delete, force, &loans, &mut report)?;
         }
         Ok(report)
+    }
+
+    /// Every repo in the workspace or the library that borrows objects from
+    /// another repo's git directory through `objects/info/alternates`.
+    ///
+    /// The library lives inside the workspace, so the one walk from the root
+    /// finds the library's bare entries along with the working set.
+    fn object_loans(&self) -> Vec<ObjectLoan> {
+        find_repos_below(&self.path)
+            .into_iter()
+            .filter_map(|(repo, kind)| {
+                let objects = objects_dir(&repo, kind);
+                let lenders = borrowed_object_dirs(&objects);
+                if lenders.is_empty() {
+                    return None;
+                }
+                let borrower = std::fs::canonicalize(&objects).unwrap_or(objects);
+                Some(ObjectLoan { borrower, lenders })
+            })
+            .collect()
     }
 
     /// Drop a single repository: store it in the library (unless deleting) and
@@ -2003,6 +2105,7 @@ impl Workspace {
         repo: &Path,
         delete: bool,
         force: bool,
+        loans: &[ObjectLoan],
         report: &mut DropReport,
     ) -> Result<()> {
         // Everything below moves or deletes the directory, so a path that
@@ -2045,6 +2148,19 @@ impl Workspace {
             debug!(repo = %repo.display(), %blocker, "Refusing to drop repository");
             report.skipped.push((relative_path, blocker));
             return Ok(());
+        }
+
+        // Other repos reading objects out of this git directory lose them the
+        // moment it moves, and for good if it is deleted. That is their work,
+        // not this repo's, so it is checked ahead of `force` too.
+        match borrowers_of(repo, loans) {
+            0 => {}
+            count => {
+                let blocker = DropBlocker::LentObjects(count);
+                debug!(repo = %repo.display(), %blocker, "Refusing to drop repository");
+                report.skipped.push((relative_path, blocker));
+                return Ok(());
+            }
         }
 
         // Storing has to find room in the library. An entry already at this
@@ -3342,6 +3458,73 @@ mod tests {
         assert_eq!(report.dropped, vec!["main".to_string()]);
     }
 
+    /// `git clone --shared` (and `--reference`) leaves a repo that reads its
+    /// objects out of another one's git directory and holds no copy of them.
+    /// Moving that git directory into the library left the borrower reading
+    /// "bad object HEAD", and deleting it destroyed the borrower's history,
+    /// with the lender reported dropped either way. A borrower in the library
+    /// borrows just the same, and so does one borrowing through another.
+    #[test]
+    fn drop_refuses_a_repo_others_borrow_objects_from() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let lender = workspace.path.join("lender");
+        repo_with_a_commit(&lender);
+        git(
+            &workspace.path,
+            &["clone", "--quiet", "--shared", "lender", "borrower"],
+        );
+        git(
+            &workspace.path,
+            &["clone", "--quiet", "--shared", "borrower", "chained"],
+        );
+        let blocked = |name: &str, count: usize| {
+            let pattern = name.parse::<RepoPattern>().unwrap();
+            for (delete, force) in [(false, false), (false, true), (true, true)] {
+                let report = workspace.drop(&pattern, delete, force).unwrap();
+                assert!(report.dropped.is_empty());
+                assert_eq!(
+                    report.skipped,
+                    vec![(name.to_string(), DropBlocker::LentObjects(count))]
+                );
+                assert!(workspace.path.join(name).join(".git").is_dir());
+            }
+        };
+        // `chained` borrows from `lender` through `borrower`
+        blocked("lender", 2);
+        blocked("borrower", 1);
+
+        // Once `chained` holds its own objects, `borrower` lends to nobody
+        let chained = workspace.path.join("chained");
+        git(&chained, &["repack", "--quiet", "-a", "-d"]);
+        fs::remove_file(chained.join(".git/objects/info/alternates")).unwrap();
+        let report = workspace
+            .drop(&"borrower".parse::<RepoPattern>().unwrap(), false, false)
+            .unwrap();
+        assert_eq!(report.dropped, vec!["borrower".to_string()]);
+
+        // From the library, it still borrows from `lender`
+        blocked("lender", 1);
+        let stored = workspace.library_path().join("borrower");
+        git(&stored, &["repack", "--quiet", "-a", "-d"]);
+        fs::remove_file(stored.join("objects/info/alternates")).unwrap();
+        let report = workspace
+            .drop(&"lender".parse::<RepoPattern>().unwrap(), true, true)
+            .unwrap();
+        assert_eq!(report.dropped, vec!["lender".to_string()]);
+
+        // And what was borrowed survived the lender's going
+        workspace.restore_from_library("borrower").unwrap();
+        assert_eq!(
+            check_repo_status(&workspace.path.join("borrower")),
+            RepoStatus::Clean
+        );
+        assert_eq!(check_repo_status(&chained), RepoStatus::Clean);
+    }
+
     /// `git worktree` leaves the registration behind when the worktree itself
     /// is deleted rather than removed; `git worktree prune` is what collects
     /// it. Nothing points at the git directory through a registration like
@@ -3384,7 +3567,11 @@ mod tests {
         let mut report = DropReport::default();
         let through_the_root = workspace.path.join("../outside/repo");
         for repo in [outside.clone(), through_the_root] {
-            assert!(workspace.drop_repo(&repo, true, true, &mut report).is_err());
+            assert!(
+                workspace
+                    .drop_repo(&repo, true, true, &[], &mut report)
+                    .is_err()
+            );
         }
         assert!(outside.join(".git").exists());
         assert!(report.is_empty());
@@ -4143,7 +4330,7 @@ mod tests {
         for delete in [false, true] {
             assert!(
                 workspace
-                    .drop_repo(&through_the_link, delete, true, &mut report)
+                    .drop_repo(&through_the_link, delete, true, &[], &mut report)
                     .is_err()
             );
             assert!(outside.join("file.txt").exists());
@@ -4165,7 +4352,11 @@ mod tests {
         // A workspace that is itself a git repo is still not a repo the
         // workspace holds; deleting it would take the library with it
         let mut report = DropReport::default();
-        assert!(workspace.drop_repo(&root, true, true, &mut report).is_err());
+        assert!(
+            workspace
+                .drop_repo(&root, true, true, &[], &mut report)
+                .is_err()
+        );
         assert!(root.exists());
         assert!(workspace.library_path().exists());
         assert!(report.is_empty());
