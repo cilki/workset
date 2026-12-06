@@ -231,7 +231,9 @@ Neither does a repo whose objects another repo borrows. `git clone --shared` and
 `git clone --reference` make a repo that reads objects out of the original's git
 directory (listed in its `objects/info/alternates`) instead of keeping copies,
 so taking that git directory away would break the clone, whether it's in the
-workspace or the library. Have the clone copy what it borrows first:
+workspace or the library. The same goes for a clone of one of the repo's
+submodules, which borrows from the git directory under the repo's
+`.git/modules`. Have the clone copy what it borrows first:
 
 ```sh
 ❯ git clone --shared github.com/jqlang/jq jq-experiment

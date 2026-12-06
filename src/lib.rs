@@ -1084,15 +1084,24 @@ struct ObjectLoan {
     lenders: Vec<PathBuf>,
 }
 
-/// How many of `loans` are taken out against the git directory of the
-/// worktree at `repo`: the repos that would lose objects if it went away.
+/// How many of `loans` are taken out against anything under the worktree at
+/// `repo`: the repos outside it that would lose objects if it went away.
+///
+/// Its own `.git/objects` is not the only object directory a drop takes with
+/// it. A submodule's git directory sits under `.git/modules`, and `git clone
+/// --shared` or `--reference` pointed at the submodule's checkout borrows from
+/// there, so every lender inside the repo counts. A borrower inside the repo
+/// goes wherever the repo goes and isn't counted.
 fn borrowers_of(repo: &Path, loans: &[ObjectLoan]) -> usize {
-    let Ok(objects) = std::fs::canonicalize(objects_dir(repo, RepoKind::Worktree)) else {
+    let Ok(repo) = std::fs::canonicalize(repo) else {
         return 0;
     };
     loans
         .iter()
-        .filter(|loan| loan.borrower != objects && loan.lenders.contains(&objects))
+        .filter(|loan| {
+            !loan.borrower.starts_with(&repo)
+                && loan.lenders.iter().any(|lender| lender.starts_with(&repo))
+        })
         .count()
 }
 
@@ -3523,6 +3532,62 @@ mod tests {
             RepoStatus::Clean
         );
         assert_eq!(check_repo_status(&chained), RepoStatus::Clean);
+    }
+
+    /// `git clone --shared` pointed at a submodule's checkout borrows from the
+    /// submodule's git directory under the parent's `.git/modules`, which a
+    /// drop of the parent takes with it just the same. The drop went ahead
+    /// and left the borrower reading "bad object HEAD".
+    #[test]
+    fn drop_refuses_a_repo_whose_submodule_others_borrow_objects_from() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let upstream = temp_dir.path().join("upstream");
+        repo_with_a_commit(&upstream);
+
+        let parent = workspace.path.join("parent");
+        repo_with_a_commit(&parent);
+        git(
+            &parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                &upstream.to_string_lossy(),
+                "vendor/sub",
+            ],
+        );
+        git(&parent, &["commit", "--quiet", "-m", "add submodule"]);
+        git(
+            &workspace.path,
+            &[
+                "clone",
+                "--quiet",
+                "--shared",
+                "parent/vendor/sub",
+                "borrower",
+            ],
+        );
+
+        let pattern = "parent".parse::<RepoPattern>().unwrap();
+        for (delete, force) in [(false, false), (false, true), (true, true)] {
+            let report = workspace.drop(&pattern, delete, force).unwrap();
+            assert!(report.dropped.is_empty());
+            assert_eq!(
+                report.skipped,
+                vec![("parent".to_string(), DropBlocker::LentObjects(1))]
+            );
+            assert!(parent.join(".git/modules/vendor/sub").is_dir());
+        }
+        assert_eq!(
+            check_repo_status(&workspace.path.join("borrower")),
+            RepoStatus::Clean
+        );
     }
 
     /// `git worktree` leaves the registration behind when the worktree itself
