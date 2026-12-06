@@ -1050,9 +1050,11 @@ const MAX_ALTERNATE_DEPTH: usize = 5;
 /// Every object directory that the one at `objects` reads objects from besides
 /// itself, resolved to its canonical path: the entries of its
 /// `info/alternates`, and theirs in turn, the way git reads them. A relative
-/// entry is relative to the object directory naming it. An entry that doesn't
+/// entry is relative to the object directory naming it — for `objects`
+/// itself, to `resolve_from`, which is where that directory will be when
+/// git next reads it (see [`Workspace::object_loans`]). An entry that doesn't
 /// resolve names nothing anyone could take away, so it is left out.
-fn borrowed_object_dirs(objects: &Path) -> Vec<PathBuf> {
+fn borrowed_object_dirs(objects: &Path, resolve_from: &Path) -> Vec<PathBuf> {
     let mut borrowed: Vec<PathBuf> = Vec::new();
     let mut pending = vec![(objects.to_path_buf(), 0)];
     while let Some((dir, depth)) = pending.pop() {
@@ -1062,11 +1064,12 @@ fn borrowed_object_dirs(objects: &Path) -> Vec<PathBuf> {
         let Ok(alternates) = std::fs::read_to_string(dir.join("info").join("alternates")) else {
             continue;
         };
+        let base = if depth == 0 { resolve_from } else { &dir };
         for line in alternates.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Ok(lender) = std::fs::canonicalize(dir.join(line))
+            if let Some(lender) = resolve_path(&base.join(line))
                 && !borrowed.contains(&lender)
             {
                 borrowed.push(lender.clone());
@@ -1075,6 +1078,29 @@ fn borrowed_object_dirs(objects: &Path) -> Vec<PathBuf> {
         }
     }
     borrowed
+}
+
+/// `path` resolved to the canonical path of what it names, the way the kernel
+/// would resolve it, except that it may pass through directories that don't
+/// exist yet: a `..` after one of those just steps back out of it. That is
+/// how a relative alternates entry of a library entry has to be read, from
+/// the workspace directory the entry is restored to and which isn't there
+/// while it sits in the library.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if let Ok(real) = std::fs::canonicalize(&resolved) {
+                    resolved = real;
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    std::fs::canonicalize(resolved).ok()
 }
 
 /// One repo that reads objects out of other repos' git directories: its own
@@ -2091,12 +2117,27 @@ impl Workspace {
     ///
     /// The library lives inside the workspace, so the one walk from the root
     /// finds the library's bare entries along with the working set.
+    ///
+    /// A library entry's relative alternates are read from where its object
+    /// directory goes back to on restore, `<workspace>/<path>/.git/objects`,
+    /// since that is the only place git ever follows them from. Read from
+    /// inside the library they are one directory short (`.workset/<path>/objects`
+    /// against `<path>/.git/objects`) and name nothing, so the lender a
+    /// relative `git clone --shared` borrows from was dropped from under a
+    /// stored borrower, which then failed to restore.
     fn object_loans(&self) -> Vec<ObjectLoan> {
+        let library = self.library_path();
         find_repos_below(&self.path)
             .into_iter()
             .filter_map(|(repo, kind)| {
                 let objects = objects_dir(&repo, kind);
-                let lenders = borrowed_object_dirs(&objects);
+                let resolve_from = match repo.strip_prefix(&library) {
+                    Ok(relative) if kind == RepoKind::Bare => {
+                        self.path.join(relative).join(".git").join("objects")
+                    }
+                    _ => objects.clone(),
+                };
+                let lenders = borrowed_object_dirs(&objects, &resolve_from);
                 if lenders.is_empty() {
                     return None;
                 }
@@ -3532,6 +3573,63 @@ mod tests {
             RepoStatus::Clean
         );
         assert_eq!(check_repo_status(&chained), RepoStatus::Clean);
+    }
+
+    /// A relative alternates entry is relative to the borrower's object
+    /// directory, and git only ever follows it from the workspace: in the
+    /// library the entry sits one directory shallower and names nothing. The
+    /// lender was dropped from under a stored borrower like that, which then
+    /// failed to restore ("Could not peel reference to an object").
+    #[test]
+    fn drop_refuses_a_repo_a_stored_borrower_names_relatively() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let lender = workspace.path.join("host/lender");
+        repo_with_a_commit(&lender);
+        let borrower = workspace.path.join("host/borrower");
+        git(
+            &workspace.path,
+            &[
+                "clone",
+                "--quiet",
+                "--shared",
+                "host/lender",
+                "host/borrower",
+            ],
+        );
+        // What `git clone --shared` writes, made relative
+        fs::write(
+            borrower.join(".git/objects/info/alternates"),
+            "../../../lender/.git/objects\n",
+        )
+        .unwrap();
+        assert_eq!(check_repo_status(&borrower), RepoStatus::Clean);
+
+        let report = workspace
+            .drop(
+                &"host/borrower".parse::<RepoPattern>().unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.dropped, vec!["host/borrower".to_string()]);
+
+        let pattern = "host/lender".parse::<RepoPattern>().unwrap();
+        for (delete, force) in [(false, false), (false, true), (true, true)] {
+            let report = workspace.drop(&pattern, delete, force).unwrap();
+            assert!(report.dropped.is_empty());
+            assert_eq!(
+                report.skipped,
+                vec![("host/lender".to_string(), DropBlocker::LentObjects(1))]
+            );
+            assert!(lender.join(".git").is_dir());
+        }
+
+        workspace.restore_from_library("host/borrower").unwrap();
+        assert_eq!(check_repo_status(&borrower), RepoStatus::Clean);
     }
 
     /// `git clone --shared` pointed at a submodule's checkout borrows from the
