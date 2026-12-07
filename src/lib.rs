@@ -1645,6 +1645,28 @@ fn walk_uncommitted_changes(
         }
     };
 
+    // `status.showUntrackedFiles=no` makes gix drop the directory walk from
+    // the platform altogether, and asking for untracked files afterwards is
+    // a no-op on a platform without one. That setting is how a dotfiles repo
+    // keeps `git status` quiet, not a statement that the files git isn't
+    // listing are disposable, yet it left every untracked file out of the
+    // status and a drop deleted them along with the worktree. The walk is put
+    // back so the untracked files are seen whatever the config says.
+    let dirwalk = match repo.dirwalk_options() {
+        Ok(dirwalk) => dirwalk,
+        Err(e) => {
+            warn!(
+                path = %repo_path.display(),
+                error = %e,
+                "Failed to configure the walk for untracked files"
+            );
+            return false;
+        }
+    };
+    let platform = platform.index_worktree_options_mut(|options| {
+        options.dirwalk_options.get_or_insert(dirwalk);
+    });
+
     // One walk per core is right when this is the only walk running; it isn't
     // when a pool of workers is scanning a repo each, and then each walk takes
     // the share of the cores its worker was given.
@@ -4899,6 +4921,45 @@ mod tests {
         // --force is still how you say you meant it
         let report = workspace.drop(&pattern, false, true).unwrap();
         assert_eq!(report.dropped, vec!["staged".to_string()]);
+    }
+
+    #[test]
+    fn untracked_files_count_when_status_is_told_to_hide_them() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let repo = workspace.path.join("dotfiles");
+        repo_with_a_commit(&repo);
+        // The usual setup of a dotfiles repo, so that `git status` doesn't
+        // list everything else in the directory. It quiets the listing; it
+        // doesn't make the files it leaves out any less the user's.
+        git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        fs::create_dir(repo.join("notes")).unwrap();
+        fs::write(repo.join("notes/draft.md"), "only copy").unwrap();
+
+        assert_eq!(check_repo_status(&repo), RepoStatus::Dirty);
+        let (status, time) = check_repo_status_and_modification_time(&repo);
+        assert_eq!(status, RepoStatus::Dirty);
+        assert!(time.is_some());
+
+        let pattern = "dotfiles".parse::<RepoPattern>().unwrap();
+        for delete in [false, true] {
+            let report = workspace.drop(&pattern, delete, false).unwrap();
+            assert!(report.dropped.is_empty());
+            assert_eq!(
+                report.skipped,
+                vec![(
+                    "dotfiles".to_string(),
+                    DropBlocker::Outstanding(RepoStatus::Dirty)
+                )]
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("notes/draft.md")).unwrap(),
+                "only copy"
+            );
+        }
     }
 
     /// A repo with one commit on `main`, pushed to a bare remote beside it,
