@@ -1616,6 +1616,49 @@ fn get_last_commit_time(repo: &gix::Repository) -> Result<std::time::SystemTime>
     }
 }
 
+/// The repo's index with the skip-worktree and assume-unchanged bits cleared
+/// from every entry whose file is in the worktree, or None when no entry
+/// needs that and the index on disk can be walked as it is.
+///
+/// Both bits tell a status walk not to look at the file, which is what they
+/// are for: `git update-index --skip-worktree config.local` is the usual way
+/// to keep an edit to a tracked file out of `git status` for good. But that
+/// edit exists nowhere but the worktree a drop deletes, so a repo whose only
+/// work was hidden this way read as clean, and a plain drop — no `--force` —
+/// destroyed it; the restore checked out the committed file in its place.
+///
+/// A sparse checkout marks the files it leaves out skip-worktree too, and
+/// those are not on disk, so they keep the bit: cleared, every one of them
+/// would read as deleted. A file whose path can't be represented here is
+/// assumed present, so that what it holds is compared rather than trusted.
+fn index_seeing_hidden_files(
+    repo: &gix::Repository,
+    repo_path: &Path,
+) -> Result<Option<gix::index::File>> {
+    use gix::index::entry::Flags;
+    let hidden = Flags::SKIP_WORKTREE | Flags::ASSUME_VALID;
+
+    let index = repo.index_or_load_from_head_or_empty()?;
+    let mut index: gix::index::File = match index {
+        gix::worktree::IndexPersistedOrInMemory::Persisted(index) => (**index).clone(),
+        gix::worktree::IndexPersistedOrInMemory::InMemory(index) => index,
+    };
+
+    let mut changed = false;
+    for (entry, path) in index.entries_mut_with_paths() {
+        if !entry.flags.intersects(hidden) || entry.mode.is_sparse() {
+            continue;
+        }
+        let present = gix::path::from_bstr(path)
+            .map_or(true, |path| repo_path.join(path).symlink_metadata().is_ok());
+        if present {
+            entry.flags.remove(hidden);
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(index))
+}
+
 /// Walk everything the repository holds that its last commit doesn't — staged
 /// changes, unstaged changes and untracked files — in a single status pass,
 /// calling `visit` with the worktree path of each, or None when git reports a
@@ -1640,6 +1683,19 @@ fn walk_uncommitted_changes(
                 path = %repo_path.display(),
                 error = %e,
                 "Failed to create status platform"
+            );
+            return false;
+        }
+    };
+
+    let platform = match index_seeing_hidden_files(repo, repo_path) {
+        Ok(None) => platform,
+        Ok(Some(index)) => platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index)),
+        Err(e) => {
+            warn!(
+                path = %repo_path.display(),
+                error = %e,
+                "Failed to read the index"
             );
             return false;
         }
@@ -4899,6 +4955,52 @@ mod tests {
         // --force is still how you say you meant it
         let report = workspace.drop(&pattern, false, true).unwrap();
         assert_eq!(report.dropped, vec!["staged".to_string()]);
+    }
+
+    /// `git update-index --skip-worktree` (or `--assume-unchanged`) hides an
+    /// edit to a tracked file from `git status`, typically a local override of
+    /// a committed config. The edit is still only in the worktree, which every
+    /// drop deletes: read as clean, the repo was dropped without `--force` and
+    /// came back from the library holding the committed file instead.
+    #[test]
+    fn drop_refuses_a_repo_whose_edit_is_hidden_from_status() {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let temp_dir = TempDir::new().unwrap();
+            let workspace = Workspace {
+                path: temp_dir.path().join("ws"),
+            };
+            fs::create_dir_all(workspace.library_path()).unwrap();
+            let repo = workspace.path.join("repo");
+            repo_with_a_remote(temp_dir.path(), &repo);
+
+            git(&repo, &["update-index", flag, "file.txt"]);
+            // Hidden but unchanged is still clean
+            assert_eq!(check_repo_status(&repo), RepoStatus::Clean, "{flag}");
+
+            fs::write(repo.join("file.txt"), "local override\n").unwrap();
+            assert_eq!(git(&repo, &["status", "--porcelain"]), "", "{flag}");
+            assert_eq!(check_repo_status(&repo), RepoStatus::Dirty, "{flag}");
+            let (status, modified) = check_repo_status_and_modification_time(&repo);
+            assert_eq!(status, RepoStatus::Dirty, "{flag}");
+            assert!(modified.is_some(), "{flag}");
+
+            let pattern = "repo".parse::<RepoPattern>().unwrap();
+            let report = workspace.drop(&pattern, false, false).unwrap();
+            assert!(report.dropped.is_empty(), "{flag}");
+            assert_eq!(
+                report.skipped,
+                vec![(
+                    "repo".to_string(),
+                    DropBlocker::Outstanding(RepoStatus::Dirty)
+                )],
+                "{flag}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("file.txt")).unwrap(),
+                "local override\n",
+                "{flag}"
+            );
+        }
     }
 
     /// A repo with one commit on `main`, pushed to a bare remote beside it,
