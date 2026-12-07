@@ -1256,11 +1256,34 @@ fn clean_worktree_status(repo: &gix::Repository) -> RepoStatus {
         // read (a reftable repo, for one) is no more "no commits" than it is
         // clean.
         Unpublished::None => match repo.head() {
-            Ok(head) if head.is_unborn() => RepoStatus::NoCommits,
+            // An unborn HEAD only says the checked-out branch has no commits
+            // yet. After `git checkout --orphan` every other branch still
+            // holds its history, and calling that repo commit-less let
+            // `drop --delete` destroy the only copy of it without `--force`.
+            Ok(head) if head.is_unborn() => match holds_commits(repo) {
+                Some(true) => RepoStatus::Clean,
+                Some(false) => RepoStatus::NoCommits,
+                None => RepoStatus::Unknown,
+            },
             Ok(_) => RepoStatus::Clean,
             Err(_) => RepoStatus::Unknown,
         },
     }
+}
+
+/// Whether any local branch or the stash of the repository points at a
+/// commit, or None when its refs can't be read.
+fn holds_commits(repo: &gix::Repository) -> Option<bool> {
+    let references = repo.references().ok()?;
+    for reference in references.local_branches().ok()? {
+        if reference.ok()?.try_id().is_some() {
+            return Some(true);
+        }
+    }
+    Some(
+        repo.find_reference("refs/stash")
+            .is_ok_and(|stash| stash.try_id().is_some()),
+    )
 }
 
 /// Check repository status (commits, changes, unpushed) in a single pass.
@@ -5064,6 +5087,35 @@ mod tests {
         let pattern = "empty".parse::<RepoPattern>().unwrap();
         let report = workspace.drop(&pattern, true, false).unwrap();
         assert_eq!(report.dropped, vec!["empty".to_string()]);
+    }
+
+    /// `git checkout --orphan` leaves HEAD unborn while every other branch
+    /// keeps its history. The repo used to read as "no commits", and
+    /// `--delete` destroyed the only copy of that history without `--force`.
+    #[test]
+    fn an_orphan_checkout_still_holds_the_other_branches_commits() {
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let repo = workspace.path.join("local");
+        repo_with_a_commit(&repo);
+        git(&repo, &["checkout", "--quiet", "--orphan", "fresh"]);
+        assert_eq!(check_repo_status(&repo), RepoStatus::Clean);
+        assert_eq!(
+            check_repo_status_and_modification_time(&repo).0,
+            RepoStatus::Clean
+        );
+
+        let pattern = "local".parse::<RepoPattern>().unwrap();
+        let report = workspace.drop(&pattern, true, false).unwrap();
+        assert!(report.dropped.is_empty());
+        assert_eq!(
+            report.skipped,
+            vec![("local".to_string(), DropBlocker::Unpublished)]
+        );
+        assert!(repo.join(".git").is_dir());
     }
 
     /// A submodule's commits live in its git directory under the parent's
