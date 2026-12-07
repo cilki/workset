@@ -869,6 +869,16 @@ pub enum DropBlocker {
     /// and deleting it destroys their history for good. What would be lost
     /// is theirs, not this repo's, so `--force` can't decide it.
     LentObjects(usize),
+
+    /// The repo's path in the workspace isn't valid UTF-8. The library names
+    /// its entries by workspace-relative path, and workset carries those as
+    /// strings, so a byte that isn't UTF-8 comes out as U+FFFD: the store
+    /// looked for the git directory of a *different* path. With nothing
+    /// there it failed and abandoned the rest of the drop; with a repo there
+    /// (`caf\xe9` beside `caf\u{fffd}`) it moved that repo's git directory
+    /// into the library and then deleted this one's. A `--delete` stores
+    /// nothing, so it isn't blocked.
+    NonUtf8Path,
 }
 
 impl DropBlocker {
@@ -898,6 +908,7 @@ impl DropBlocker {
             Self::LentObjects(_) => {
                 "run 'git repack -a -d' in each and delete their objects/info/alternates first"
             }
+            Self::NonUtf8Path => "rename it, or use --delete to discard it",
         }
     }
 }
@@ -925,6 +936,9 @@ impl std::fmt::Display for DropBlocker {
             }
             Self::LentObjects(1) => f.write_str("1 other repo borrows its objects"),
             Self::LentObjects(count) => write!(f, "{} other repos borrow its objects", count),
+            Self::NonUtf8Path => {
+                f.write_str("its path isn't valid UTF-8, so the library can't hold it")
+            }
         }
     }
 }
@@ -2211,6 +2225,16 @@ impl Workspace {
                 report.skipped.push((relative_path, blocker));
                 return Ok(());
             }
+        }
+
+        // The library is addressed by `relative_path`, which is lossy for a
+        // path that isn't UTF-8 and so names some other directory. That is
+        // not work `--force` can decide to discard, so it is checked ahead of it.
+        if !delete && relative.to_str().is_none() {
+            let blocker = DropBlocker::NonUtf8Path;
+            debug!(repo = %repo.display(), %blocker, "Refusing to drop repository");
+            report.skipped.push((relative_path, blocker));
+            return Ok(());
         }
 
         // Storing has to find room in the library. An entry already at this
@@ -5013,6 +5037,58 @@ mod tests {
         let report = workspace.drop(&pattern, false, false).unwrap();
         assert_eq!(report.dropped, vec!["repo".to_string()]);
         assert!(!repo.exists());
+    }
+
+    /// The library is addressed by a lossy string of the repo's path, so a
+    /// name that isn't UTF-8 came out naming the repo beside it whose name
+    /// has a real U+FFFD in the same place: that repo's git directory went
+    /// into the library, unpushed commits and all, and this one's was
+    /// deleted.
+    #[cfg(unix)]
+    #[test]
+    fn drop_refuses_a_repo_whose_path_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let workspace = Workspace {
+            path: temp_dir.path().join("ws"),
+        };
+        fs::create_dir_all(workspace.library_path()).unwrap();
+        let invalid = workspace.path.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let lookalike = workspace.path.join("caf\u{fffd}");
+        repo_with_a_remote(temp_dir.path(), &invalid);
+        repo_with_a_commit(&lookalike);
+        let lookalike_head = git(&lookalike, &["rev-parse", "HEAD"]);
+
+        let report = workspace.drop_under(&invalid, false, false).unwrap();
+        assert!(report.dropped.is_empty());
+        assert_eq!(
+            report.skipped,
+            vec![("caf\u{fffd}".to_string(), DropBlocker::NonUtf8Path)]
+        );
+        // Neither repo was touched, nor the library
+        assert!(invalid.join(".git").is_dir());
+        assert_eq!(git(&lookalike, &["rev-parse", "HEAD"]), lookalike_head);
+        assert!(workset_library_is_empty(&workspace));
+
+        // --force can't make the library hold a path it can't name
+        let report = workspace.drop_under(&invalid, false, true).unwrap();
+        assert!(report.dropped.is_empty());
+        assert!(invalid.join(".git").is_dir());
+
+        // A --delete stores nothing, so it goes ahead
+        let report = workspace.drop_under(&invalid, true, false).unwrap();
+        assert_eq!(report.dropped.len(), 1);
+        assert!(!invalid.exists());
+        assert_eq!(git(&lookalike, &["rev-parse", "HEAD"]), lookalike_head);
+        assert!(workset_library_is_empty(&workspace));
+    }
+
+    fn workset_library_is_empty(workspace: &Workspace) -> bool {
+        fs::read_dir(workspace.library_path())
+            .unwrap()
+            .next()
+            .is_none()
     }
 
     /// A repo no remote was ever fetched from reads as clean, because there
